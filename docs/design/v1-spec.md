@@ -78,7 +78,8 @@ tsukaiban デーモン ──(回収・冪等マージ)──▶ queue/inbox/{ag
 
 ## 4. 常駐と起動
 
-- **shogun tmux セッションの専用 window/pane で前面実行**する。`remain-on-exit` + `pane-died` hook で自動 respawn。
+- **専用 tmux セッション（`tsukaiban`）の pane で前面実行**する。`remain-on-exit` + `pane-died` hook で自動 respawn。閲覧は `tmux attach -t tsukaiban`。
+  - 【運用修正 2026-07-22】当初は「shogun セッション内の専用 window」としたが、attach 時のアクティブ window を奪い殿と将軍の対話を妨げる実害が出たため、専用セッションへ分離。「tmux 上で前面実行・可視・自動 respawn」という決定の本質は不変。
 - 根拠: この系の存立基盤は tmux であり、tmux より堅い常駐層に載せる意味が薄い。pane 前面実行は生死の確定検知（exit 表示）とログの直視を殿に提供し、可観測性重視の裁定（headless 不採用）と整合する。macOS/WSL2/docker で同一挙動。
 - launchd/systemd への昇格は無人運転が必要になった段階（v2 以降）の検討事項。
 - なお現行の watcher_supervisor.sh は実運用で起動されておらず（shutsujin が watcher を直接 nohup 起動）、事実上の常駐保証は現状存在しない。v1 の respawn hook は純増の改善である。
