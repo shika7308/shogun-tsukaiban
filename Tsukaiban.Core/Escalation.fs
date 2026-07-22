@@ -46,7 +46,10 @@ module Escalation =
           Cli: CliType
           Busy: bool
           Now: DateTimeOffset
-          State: EscalationState }
+          State: EscalationState
+          /// Metsuke only: Phase3 /clear is permitted solely under RC-2
+          /// (report pending + context latch stuck). Ignored for other roles.
+          MetsukeRc2Eligible: bool }
 
     /// The Phase2 action differs by CLI: copilot/kimi get the Escape recovery
     /// sequence, everyone else downgrades to a plain nudge; shogun always plain.
@@ -92,7 +95,7 @@ module Escalation =
                         | Shogun
                         | Karo
                         | Gunshi -> false
-                        | Metsuke
+                        | Metsuke -> input.MetsukeRc2Eligible
                         | Ashigaru -> true
 
                     let cliAllows = (CliRules.forCli input.Cli).Phase3ResetAllowed

@@ -64,7 +64,7 @@ type private World(repo: TempRepo) =
     let logger = Logger(Path.Combine(repo.Root, "logs", "t.jsonl"), stdout = nullStdout)
     let cfg = { TsukaibanConfig.defaults with IdleFlagDir = Path.Combine(repo.Root, "flags") }
     let delivery = Delivery(tmux, logger, instantDelay)
-    let cycle = AgentCycle(cfg, repo.Paths, tmux, logger, delivery)
+    let cycle = AgentCycle(cfg, repo.Paths, tmux, logger, delivery, instantDelay)
     let states = StateManager(repo.Paths.StateFile, logger)
 
     member _.Tmux = tmux
@@ -265,4 +265,109 @@ let ``unread cleared resets the escalation timer`` () : Task =
         w.WriteInbox(a, [ msg "m1" "other_info" true ])
         do! w.Cycle.Run(c, t0.AddSeconds 30.0, w.States)
         Assert.True((w.States.Get a).Escalation.FirstUnreadSeen.IsNone)
+    }
+
+[<Fact>]
+let ``live context reset is followed by startup prompt and auto-recovery hint`` () : Task =
+    task {
+        use repo = new TempRepo()
+        let w = World repo
+        let a = agent "ashigaru1"
+        w.MakeIdle a
+        w.WriteInbox(a, [ msg "m1" "task_assigned" false ])
+
+        do! w.Cycle.Run(ctx "ashigaru1" "multiagent:agents.1" Claude Live, t0, w.States)
+
+        let sends = w.Tmux.Sends |> Seq.map snd |> List.ofSeq
+        Assert.Contains("literal:/clear", sends)
+        Assert.Contains(sends, fun s -> s.StartsWith "literal:Session Start")
+
+        let hints =
+            w.ReadInbox a
+            |> List.filter (fun m -> m.From = "inbox_watcher" && m.Content.Contains "[auto-recovery]")
+
+        Assert.Single(hints) |> ignore
+        Assert.False(hints.Head.Read)
+    }
+
+[<Fact>]
+let ``auto-recovery hint is not duplicated while one is pending`` () : Task =
+    task {
+        use repo = new TempRepo()
+        let w = World repo
+        let a = agent "metsuke"
+        let c = ctx "metsuke" "multiagent:agents.7" Claude Live
+        w.MakeIdle a
+        w.WriteInbox(a, [ msg "r1" "report_received" false ])
+
+        do! w.Cycle.Run(c, t0, w.States)
+        // RC-1 latch released, second trigger while the first hint is unread.
+        let withHint = w.ReadInbox a
+        w.WriteInbox(a, (withHint |> List.map (fun m -> if m.Id = "r1" then { m with Read = true } else m)) @ [ msg "r2" "report_received" false ])
+        w.MakeIdle a
+        do! w.Cycle.Run(c, t0.AddSeconds 60.0, w.States)
+
+        let hints =
+            w.ReadInbox a
+            |> List.filter (fun m -> m.From = "inbox_watcher" && m.Content.Contains "[auto-recovery]" && not m.Read)
+
+        Assert.Single(hints) |> ignore
+    }
+
+[<Fact>]
+let ``auto-recovery is skipped when karo cancelled the task`` () : Task =
+    task {
+        use repo = new TempRepo()
+        let w = World repo
+        let a = agent "ashigaru3"
+        Directory.CreateDirectory(Path.Combine(repo.Root, "queue", "tasks")) |> ignore
+        File.WriteAllText(Path.Combine(repo.Root, "queue", "tasks", "ashigaru3.yaml"), "status: cancelled\n")
+        w.MakeIdle a
+        w.WriteInbox(a, [ msg "s1" "clear_command" false ])
+
+        do! w.Cycle.Run(ctx "ashigaru3" "multiagent:agents.3" Claude Live, t0, w.States)
+
+        let hints =
+            w.ReadInbox a |> List.filter (fun m -> m.Content.Contains "[auto-recovery]")
+
+        Assert.Empty(hints)
+    }
+
+[<Fact>]
+let ``stale busy without heartbeat forces the idle flag and the nudge goes out`` () : Task =
+    task {
+        use repo = new TempRepo()
+        let w = World repo
+        let a = agent "ashigaru4"
+        let c = ctx "ashigaru4" "multiagent:agents.4" Claude Live
+        // busy (no idle flag), unread pending; first cycle stamps the timer.
+        w.WriteInbox(a, [ msg "m1" "other_info" false ])
+        do! w.Cycle.Run(c, t0, w.States)
+        Assert.Empty(w.Tmux.Sends)
+
+        // 700s later: over the 600s ceiling, no heartbeat → forced idle. The
+        // preserved timer puts the ladder at Phase3, so a context reset fires.
+        do! w.Cycle.Run(c, t0.AddSeconds 700.0, w.States)
+
+        Assert.True(IdleFlags.isIdle w.Cfg.IdleFlagDir a)
+        Assert.Contains(("multiagent:agents.4", "literal:/clear"), w.Tmux.Sends)
+    }
+
+[<Fact>]
+let ``fresh heartbeat protects a long-running agent from forced idle`` () : Task =
+    task {
+        use repo = new TempRepo()
+        let w = World repo
+        let a = agent "ashigaru5"
+        let c = ctx "ashigaru5" "multiagent:agents.5" Claude Live
+        w.WriteInbox(a, [ msg "m1" "other_info" false ])
+        do! w.Cycle.Run(c, t0, w.States)
+
+        // Heartbeat fresh relative to wall clock (file mtime is real).
+        Directory.CreateDirectory w.Cfg.IdleFlagDir |> ignore
+        File.WriteAllText(IdleFlags.heartbeatPath w.Cfg.IdleFlagDir a, "")
+        do! w.Cycle.Run(c, DateTimeOffset.Now, w.States)
+
+        Assert.False(IdleFlags.isIdle w.Cfg.IdleFlagDir a)
+        Assert.Empty(w.Tmux.Sends)
     }

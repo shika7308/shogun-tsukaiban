@@ -110,6 +110,59 @@ type Delivery(tmux: ITmux, logger: Logger, ?delay: int -> Task) =
             return! this.SendNudge(nudgeTarget, text, cli)
         }
 
+    /// The recovery steps typed into a pane after a context reset. Verbatim
+    /// from the legacy send_startup_prompt / cli_adapter get_startup_prompt.
+    static member StartupPromptText(agent: AgentId, cli: CliType) =
+        let id = AgentId.value agent
+
+        match cli with
+        | Codex ->
+            "Session Start — do ALL of this in one turn, do NOT stop early: 1) tmux display-message -t \"$TMUX_PANE\" -p '#{@agent_id}' to identify yourself. 2) Read queue/tasks/"
+            + id
+            + ".yaml. 3) Read queue/inbox/"
+            + id
+            + ".yaml, mark read:true. 4) Read files listed in context_files. 5) Execute the assigned task to completion — edit files, run commands, write reports. Keep working until the task is done."
+        | _ ->
+            "Session Start — do ALL of this in one turn, do NOT stop early: 1) tmux display-message to identify yourself. 2) Read queue/tasks/"
+            + id
+            + ".yaml. 3) Read queue/inbox/"
+            + id
+            + ".yaml, mark read:true. 4) Read context_files. 5) Execute the assigned task to completion — edit files, run commands, write reports. Keep working until done."
+
+    /// After a context reset: poll for idle (3×5s; proceed anyway if still
+    /// busy, as legacy did), dismiss the suggestion UI, then type the recovery
+    /// prompt. opencode auto-loads and skips the dismiss prefix.
+    member _.SendStartupPrompt(target: CommandTarget, cli: CliType, isBusy: unit -> bool) : Task<Result<unit, string>> =
+        task {
+            let pane = CommandTarget.pane target
+            let agent = CommandTarget.agent target
+
+            let mutable attempt = 0
+
+            while attempt < 3 && isBusy () do
+                do! delay 5000
+                attempt <- attempt + 1
+
+            let prompt = Delivery.StartupPromptText(agent, cli)
+
+            if cli <> OpenCode then
+                tmux.SendLiteral(pane, "x") |> ignore
+                do! delay 300
+                tmux.SendKey(pane, "C-u") |> ignore
+                do! delay 300
+
+            match tmux.SendLiteral(pane, prompt) with
+            | Error e -> return Error e
+            | Ok() ->
+                do! delay 300
+
+                match tmux.SendKey(pane, "Enter") with
+                | Error e -> return Error e
+                | Ok() ->
+                    logger.Info(AgentId.value agent, "startup-prompt", "sent")
+                    return Ok()
+        }
+
     /// Special: /model switch (claude/kimi only — callers must have checked
     /// SupportsModelSwitch; this re-checks and refuses otherwise).
     member _.SendModelSwitch(target: CommandTarget, cli: CliType, modelArg: string) : Task<Result<unit, string>> =

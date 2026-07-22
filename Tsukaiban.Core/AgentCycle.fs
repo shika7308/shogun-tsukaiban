@@ -27,6 +27,9 @@ module RepoPaths =
     let spoolDir (paths: RepoPaths) (agent: AgentId) =
         Path.Combine(paths.SpoolDir, AgentId.value agent)
 
+    let taskPath (paths: RepoPaths) (agent: AgentId) =
+        Path.Combine(paths.Root, "queue", "tasks", $"%s{AgentId.value agent}.yaml")
+
 /// Whether this agent's side effects are real or logged-only (v1-spec §8:
 /// shadow first, then per-agent cutover).
 type AgentMode =
@@ -68,11 +71,15 @@ type AgentContext =
 
 /// One observe→decide→act pass for one agent. Called on inbox/spool change
 /// events and on the safety-net tick.
-type AgentCycle(cfg: TsukaibanConfig, paths: RepoPaths, tmux: ITmux, logger: Logger, delivery: Delivery) =
+type AgentCycle(cfg: TsukaibanConfig, paths: RepoPaths, tmux: ITmux, logger: Logger, delivery: Delivery, ?delay: int -> Task) =
 
+    let delay = defaultArg delay (fun ms -> Task.Delay ms)
     let escalationCfg = TsukaibanConfig.toEscalationConfig cfg
 
     let name (ctx: AgentContext) = AgentId.value ctx.Agent
+
+    let idleFlagPresent (ctx: AgentContext) =
+        IdleFlags.isIdle cfg.IdleFlagDir ctx.Agent
 
     /// claude contract: idle flag present = idle. Plus forced-busy for 30s
     /// after a context reset (the pane is mid-/clear). Non-claude CLIs used
@@ -86,7 +93,99 @@ type AgentCycle(cfg: TsukaibanConfig, paths: RepoPaths, tmux: ITmux, logger: Log
 
         recentReset || not (IdleFlags.isIdle cfg.IdleFlagDir ctx.Agent)
 
-    member private _.ExecuteSpecial(ctx: AgentContext, m: Message, cmd: SpecialCommand) : Task<unit> =
+    /// Stale-busy net: busy with pending unread beyond the ceiling and no
+    /// fresh heartbeat → force the idle flag (the agent is presumed wedged).
+    /// Returns the effective busy value for this cycle.
+    member private _.ApplyStaleBusyNet(ctx: AgentContext, state: PersistedAgentState, now: DateTimeOffset, busy: bool) =
+        if not busy then
+            false
+        else
+            let meta = TaskMeta.read (RepoPaths.taskPath paths ctx.Agent)
+
+            let input: StaleBusy.Input =
+                { BusySince = state.Escalation.FirstUnreadSeen
+                  Now = now
+                  StaleBusyLimitSeconds = cfg.StaleBusyLimit
+                  StaleBusyBufferSeconds = cfg.StaleBusyBuffer
+                  ExpectedDurationSeconds = meta.ExpectedDurationSeconds
+                  HeartbeatFresh = IdleFlags.heartbeatFresh cfg.IdleFlagDir ctx.Agent now cfg.HeartbeatStale }
+
+            if not (StaleBusy.shouldForceIdle input) then
+                busy
+            else
+                match ctx.Mode with
+                | Shadow ->
+                    logger.Shadow(name ctx, "stale-busy", $"would force idle (ceiling=%d{StaleBusy.ceiling input}s)")
+                    busy
+                | Live ->
+                    logger.Warn(name ctx, "stale-busy", $"forcing idle flag (ceiling=%d{StaleBusy.ceiling input}s exceeded)")
+
+                    match IdleFlags.touchIdle cfg.IdleFlagDir ctx.Agent with
+                    | Ok() -> false
+                    | Error e ->
+                        logger.Error(name ctx, "stale-busy-touch", e)
+                        busy
+
+    /// The legacy auto-recovery hint: after a real context reset, plant a
+    /// task_assigned so the reborn session resumes its task. Guards: only one
+    /// pending hint at a time; skip when karo cancelled the task on purpose.
+    member private _.EnqueueAutoRecovery(ctx: AgentContext, now: DateTimeOffset) : Task<unit> =
+        task {
+            // Settle before judging task status (legacy waited ~8s so a
+            // clear_command-driven cancellation could land first).
+            do! delay 8000
+
+            let meta = TaskMeta.read (RepoPaths.taskPath paths ctx.Agent)
+
+            match meta.Status with
+            | Some("cancelled" | "idle") ->
+                logger.Info(name ctx, "auto-recovery-skip", $"task status=%A{meta.Status}")
+            | _ ->
+                let inboxPath = RepoPaths.inboxPath paths ctx.Agent
+
+                match InboxYaml.parse (File.ReadAllText inboxPath) with
+                | Error e -> logger.Error(name ctx, "auto-recovery-read", e)
+                | Ok messages ->
+                    let pendingHint =
+                        messages
+                        |> List.exists (fun m ->
+                            m.From = "inbox_watcher"
+                            && m.Type = "task_assigned"
+                            && not m.Read
+                            && m.Content.Contains "[auto-recovery]")
+
+                    if pendingHint then
+                        logger.Info(name ctx, "auto-recovery-skip", "hint already pending")
+                    else
+                        let agentName = name ctx
+
+                        let hint =
+                            { Id = $"""msg_auto_recovery_%s{now.ToString "yyyyMMdd_HHmmss"}_%s{Guid.NewGuid().ToString("N").Substring(0, 8)}"""
+                              From = "inbox_watcher"
+                              Content =
+                                $"[auto-recovery] /clear 後の再着手通知。queue/tasks/%s{agentName}.yaml を再読し、assigned タスクを即時再開せよ。"
+                              Type = "task_assigned"
+                              Read = false
+                              Timestamp = now.ToString "yyyy-MM-ddTHH:mm:ss" }
+
+                        match AtomicFile.writeAllText inboxPath (InboxYaml.serialize (messages @ [ hint ])) with
+                        | Ok() -> logger.Info(name ctx, "auto-recovery", hint.Id)
+                        | Error e -> logger.Error(name ctx, "auto-recovery-write", e)
+        }
+
+    /// Startup prompt + auto-recovery hint after every real context reset.
+    member private this.PostResetFollowUp(ctx: AgentContext, target: CommandTarget, now: DateTimeOffset) : Task<unit> =
+        task {
+            let! r = delivery.SendStartupPrompt(target, ctx.Cli, fun () -> not (idleFlagPresent ctx))
+
+            match r with
+            | Ok() -> ()
+            | Error e -> logger.Warn(name ctx, "startup-prompt-failed", e)
+
+            do! this.EnqueueAutoRecovery(ctx, now)
+        }
+
+    member private this.ExecuteSpecial(ctx: AgentContext, m: Message, cmd: SpecialCommand, now: DateTimeOffset) : Task<unit> =
         task {
             let target =
                 CommandTarget.ofNudgeTarget { Agent = ctx.Agent; Pane = ctx.Pane }
@@ -104,7 +203,7 @@ type AgentCycle(cfg: TsukaibanConfig, paths: RepoPaths, tmux: ITmux, logger: Log
                     let! r = delivery.SendContextReset(target, ctx.Cli)
 
                     match r with
-                    | Ok() -> ()
+                    | Ok() -> do! this.PostResetFollowUp(ctx, target, now)
                     | Error e -> logger.Warn(name ctx, "clear-failed", e)
                 | SpecialCommand.ModelSwitch ->
                     let! r = delivery.SendModelSwitch(target, ctx.Cli, m.Content)
@@ -148,14 +247,31 @@ type AgentCycle(cfg: TsukaibanConfig, paths: RepoPaths, tmux: ITmux, logger: Log
 
             let role = AgentId.role ctx.Agent
             let info = Classification.classify role messages
-            let state = states.Get ctx.Agent
-            let busy = this.IsBusy(ctx, state, now)
 
-            // 3. Specials: execute, then mark read (the legacy read-time consume).
+            // First observation of pending unread stamps the timer even while
+            // busy (legacy FIRST_UNREAD_SEEN semantics) — the stale-busy net
+            // measures from here.
+            let state =
+                let s = states.Get ctx.Agent
+
+                if info.NormalCount > 0 && s.Escalation.FirstUnreadSeen.IsNone then
+                    { s with
+                        Escalation = { s.Escalation with FirstUnreadSeen = Some now } }
+                else
+                    s
+
+            let busy =
+                let raw = this.IsBusy(ctx, state, now)
+
+                if info.NormalCount > 0 then
+                    this.ApplyStaleBusyNet(ctx, state, now, raw)
+                else
+                    raw
+
+            // 3. Specials: mark read first (the legacy read-time consume — and
+            // execution's follow-ups append to the inbox, so consuming later
+            // would clobber them), then execute.
             if not (List.isEmpty info.Specials) then
-                for m, cmd in info.Specials do
-                    do! this.ExecuteSpecial(ctx, m, cmd)
-
                 match ctx.Mode with
                 | Shadow -> () // the legacy watcher still owns consumption
                 | Live ->
@@ -168,6 +284,9 @@ type AgentCycle(cfg: TsukaibanConfig, paths: RepoPaths, tmux: ITmux, logger: Log
                     match AtomicFile.writeAllText inboxPath (InboxYaml.serialize updated) with
                     | Ok() -> ()
                     | Error e -> logger.Error(name ctx, "special-consume-write", e)
+
+                for m, cmd in info.Specials do
+                    do! this.ExecuteSpecial(ctx, m, cmd, now)
 
             // 4. RC-1: release metsuke's context latch when the triggering QC finished.
             let unreadIds = info.Normals |> List.map (fun m -> m.Id) |> Set.ofList
@@ -211,17 +330,6 @@ type AgentCycle(cfg: TsukaibanConfig, paths: RepoPaths, tmux: ITmux, logger: Log
             then
                 let target = CommandTarget.ofNudgeTarget { Agent = ctx.Agent; Pane = ctx.Pane }
 
-                match ctx.Mode, target with
-                | Shadow, _ ->
-                    logger.Shadow(name ctx, "auto-reset", "would send context reset for work trigger")
-                | Live, Some target ->
-                    let! r = delivery.SendContextReset(target, ctx.Cli)
-
-                    match r with
-                    | Ok() -> ()
-                    | Error e -> logger.Warn(name ctx, "auto-reset-failed", e)
-                | Live, None -> ()
-
                 let triggerId =
                     if role = Metsuke then List.tryHead info.ReportIds else None
 
@@ -235,23 +343,45 @@ type AgentCycle(cfg: TsukaibanConfig, paths: RepoPaths, tmux: ITmux, logger: Log
                                 LastResetSentAt = Some now } }
                 )
 
+                match ctx.Mode, target with
+                | Shadow, _ ->
+                    logger.Shadow(name ctx, "auto-reset", "would send context reset for work trigger")
+                | Live, Some target ->
+                    let! r = delivery.SendContextReset(target, ctx.Cli)
+
+                    match r with
+                    | Ok() -> do! this.PostResetFollowUp(ctx, target, now)
+                    | Error e -> logger.Warn(name ctx, "auto-reset-failed", e)
+                | Live, None -> ()
+
                 return ()
             else
 
             // 7. Escalation ladder + nudge gates.
-            if cfg.DisableEscalation then
-                states.Set(ctx.Agent, state)
-                return ()
-            else
-
             let action, escalation =
-                Escalation.decide
-                    escalationCfg
-                    { Role = role
-                      Cli = ctx.Cli
-                      Busy = busy
-                      Now = now
-                      State = state.Escalation }
+                if cfg.DisableEscalation || cfg.AswPhase <= 1 then
+                    // Ladder off: plain nudges continue, timer still tracked so
+                    // re-enabling picks up where reality is.
+                    let esc =
+                        if busy then
+                            state.Escalation
+                        else
+                            match state.Escalation.FirstUnreadSeen with
+                            | None -> { state.Escalation with FirstUnreadSeen = Some now }
+                            | Some _ -> state.Escalation
+
+                    (if busy then EscalationAction.Halt "busy" else EscalationAction.NormalNudge), esc
+                else
+                    Escalation.decide
+                        escalationCfg
+                        { Role = role
+                          Cli = ctx.Cli
+                          Busy = busy
+                          Now = now
+                          State = state.Escalation
+                          MetsukeRc2Eligible =
+                            role = Metsuke
+                            && Metsuke.rc2Eligible state.Escalation (not (List.isEmpty info.ReportIds)) }
 
             let state = { state with Escalation = escalation }
 
@@ -273,44 +403,65 @@ type AgentCycle(cfg: TsukaibanConfig, paths: RepoPaths, tmux: ITmux, logger: Log
             | EscalationAction.ContextReset ->
                 let target = CommandTarget.ofNudgeTarget { Agent = ctx.Agent; Pane = ctx.Pane }
 
+                // RC-2 self-recovery: re-latch onto the oldest pending report.
+                let state =
+                    if role = Metsuke then
+                        { state with
+                            Escalation =
+                                { state.Escalation with
+                                    MetsukeTriggerId = List.tryHead info.ReportIds } }
+                    else
+                        state
+
+                states.Set(ctx.Agent, state)
+
                 match ctx.Mode, target with
                 | Shadow, _ -> logger.Shadow(name ctx, "escalate-reset", "would send phase3 context reset")
                 | Live, Some target ->
                     let! r = delivery.SendContextReset(target, ctx.Cli)
 
                     match r with
-                    | Ok() -> ()
+                    | Ok() -> do! this.PostResetFollowUp(ctx, target, now)
                     | Error e -> logger.Warn(name ctx, "escalate-reset-failed", e)
                 | Live, None -> ()
 
-                states.Set(ctx.Agent, state)
-
             | EscalationAction.NormalNudge
             | EscalationAction.RecoveryNudge ->
-                match NudgeGates.decide gateCtx with
-                | Suppress reason ->
-                    logger.Info(name ctx, "nudge-suppressed", $"%A{reason}")
+                // ASW_DISABLE_NORMAL_NUDGE: plain nudges only reach an agent
+                // whose idle flag is present.
+                let suppressedByToggle =
+                    cfg.DisableNormalNudge
+                    && action = EscalationAction.NormalNudge
+                    && not (idleFlagPresent ctx)
+
+                if suppressedByToggle then
+                    logger.Info(name ctx, "nudge-suppressed", "DisableNormalNudge")
                     states.Set(ctx.Agent, state)
-                | SendNudge text ->
-                    let nudgeTarget = { Agent = ctx.Agent; Pane = ctx.Pane }
-
-                    match ctx.Mode with
-                    | Shadow ->
-                        logger.Shadow(name ctx, "nudge", $"would send '%s{text}' (%A{action})")
+                else
+                    match NudgeGates.decide gateCtx with
+                    | Suppress reason ->
+                        logger.Info(name ctx, "nudge-suppressed", $"%A{reason}")
                         states.Set(ctx.Agent, state)
-                    | Live ->
-                        let! result =
-                            match action, CommandTarget.ofNudgeTarget nudgeTarget with
-                            | EscalationAction.RecoveryNudge, Some target ->
-                                delivery.SendRecoveryNudge(target, text, ctx.Cli)
-                            | _ -> delivery.SendNudge(nudgeTarget, text, ctx.Cli)
+                    | SendNudge text ->
+                        let nudgeTarget = { Agent = ctx.Agent; Pane = ctx.Pane }
 
-                        match result with
-                        | Ok() ->
-                            states.Set(
-                                ctx.Agent,
-                                { state with
-                                    Throttle = Some { LastCount = info.NormalCount; SentAt = now } }
-                            )
-                        | Error _ -> states.Set(ctx.Agent, state)
+                        match ctx.Mode with
+                        | Shadow ->
+                            logger.Shadow(name ctx, "nudge", $"would send '%s{text}' (%A{action})")
+                            states.Set(ctx.Agent, state)
+                        | Live ->
+                            let! result =
+                                match action, CommandTarget.ofNudgeTarget nudgeTarget with
+                                | EscalationAction.RecoveryNudge, Some target ->
+                                    delivery.SendRecoveryNudge(target, text, ctx.Cli)
+                                | _ -> delivery.SendNudge(nudgeTarget, text, ctx.Cli)
+
+                            match result with
+                            | Ok() ->
+                                states.Set(
+                                    ctx.Agent,
+                                    { state with
+                                        Throttle = Some { LastCount = info.NormalCount; SentAt = now } }
+                                )
+                            | Error _ -> states.Set(ctx.Agent, state)
         }

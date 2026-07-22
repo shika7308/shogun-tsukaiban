@@ -202,7 +202,9 @@ module EscalationTests =
           Cli = cli
           Busy = busy
           Now = now
-          State = state }
+          State = state
+          // Tests that exercise the RC-2 gate override this explicitly.
+          MetsukeRc2Eligible = true }
 
     let started = { EscalationState.initial with FirstUnreadSeen = Some t0 }
 
@@ -241,6 +243,13 @@ module EscalationTests =
             let action, state = Escalation.decide cfg (input role Claude false (plus 300) started)
             Assert.Equal(EscalationAction.ContextReset, action)
             Assert.Equal(Some(plus 300), state.LastResetSentAt)
+
+    [<Fact>]
+    let ``phase3 for metsuke requires rc2 eligibility`` () =
+        let action, _ =
+            Escalation.decide cfg { input Metsuke Claude false (plus 300) started with MetsukeRc2Eligible = false }
+
+        Assert.Equal(EscalationAction.NormalNudge, action)
 
     [<Fact>]
     let ``phase3 never resets shogun karo gunshi`` () =
@@ -445,3 +454,66 @@ module SpoolMergeTests =
             messages,
             SpoolMerge.applyOverflowProtection SpoolMerge.defaultMaxTotal SpoolMerge.defaultKeepRead messages
         )
+
+// ---------------------------------------------------------------------------
+// Task metadata & stale-busy net
+// ---------------------------------------------------------------------------
+
+module TaskMetaTests =
+
+    [<Theory>]
+    [<InlineData("20m", 1200)>]
+    [<InlineData("600s", 600)>]
+    [<InlineData("900", 900)>]
+    [<InlineData("\"10min\"", 600)>]
+    let ``duration formats parse to seconds`` (raw: string) (expected: int) =
+        Assert.Equal(Some expected, TaskMeta.parseDuration raw)
+
+    [<Fact>]
+    let ``garbage duration is rejected`` () =
+        Assert.Equal(None, TaskMeta.parseDuration "soon")
+        Assert.Equal(None, TaskMeta.parseDuration "")
+
+    [<Fact>]
+    let ``status and expected_duration are scanned from task yaml`` () =
+        let yaml =
+            "task_id: subtask_1\nstatus: assigned\ndetails:\n  expected_duration: \"10min\"\n"
+
+        let meta = TaskMeta.parse yaml
+        Assert.Equal(Some "assigned", meta.Status)
+        Assert.Equal(Some 600, meta.ExpectedDurationSeconds)
+
+    [<Fact>]
+    let ``fields absent yield none`` () =
+        let meta = TaskMeta.parse "task_id: x\n"
+        Assert.Equal(None, meta.Status)
+        Assert.Equal(None, meta.ExpectedDurationSeconds)
+
+module StaleBusyTests =
+
+    let base' : StaleBusy.Input =
+        { BusySince = Some t0
+          Now = plus 700
+          StaleBusyLimitSeconds = 600
+          StaleBusyBufferSeconds = 300
+          ExpectedDurationSeconds = None
+          HeartbeatFresh = false }
+
+    [<Fact>]
+    let ``forces idle past the limit without heartbeat`` () =
+        Assert.True(StaleBusy.shouldForceIdle base')
+
+    [<Fact>]
+    let ``fresh heartbeat blocks forcing`` () =
+        Assert.False(StaleBusy.shouldForceIdle { base' with HeartbeatFresh = true })
+
+    [<Fact>]
+    let ``expected duration extends the ceiling`` () =
+        let input = { base' with ExpectedDurationSeconds = Some 1200 }
+        Assert.Equal(1500, StaleBusy.ceiling input)
+        Assert.False(StaleBusy.shouldForceIdle input)
+        Assert.True(StaleBusy.shouldForceIdle { input with Now = plus 1500 })
+
+    [<Fact>]
+    let ``no busy-since means nothing to force`` () =
+        Assert.False(StaleBusy.shouldForceIdle { base' with BusySince = None })
