@@ -61,4 +61,4 @@ dotnet run --project shogun-tsukaiban
 
 ## ライセンス
 
-未定。
+[MIT](LICENSE)（親リポジトリ multi-agent-shogun と同一）。
