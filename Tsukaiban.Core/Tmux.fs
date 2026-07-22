@@ -17,6 +17,12 @@ type ITmux =
     abstract GetPaneOption: pane: string * name: string -> string option
     /// Any client attached to the given session (shogun-presence input).
     abstract ClientAttached: session: string -> bool
+    /// The pane is what an attached human is currently looking at (active pane
+    /// of the active window of an attached session) — typing into it would
+    /// collide with human input (generalized FIX-4).
+    abstract IsPaneUserFacing: pane: string -> bool
+    /// All panes carrying an @agent_id option: (pane target, agent id, @agent_cli).
+    abstract ListAgentPanes: unit -> (string * string * string option) list
 
 /// Real tmux via the CLI. Every invocation is bounded by a hard timeout —
 /// the legacy `timeout 5 tmux ...` hang protection.
@@ -72,3 +78,32 @@ type RealTmux(?timeoutMs: int) =
             match this.Run [ "list-clients"; "-t"; session ] with
             | Ok out -> not (String.IsNullOrWhiteSpace out)
             | Error _ -> false
+
+        member this.IsPaneUserFacing(pane) =
+            match
+                this.Run [ "display-message"; "-t"; pane; "-p"; "#{pane_active},#{window_active},#{session_name}" ]
+            with
+            | Ok out ->
+                match out.Trim().Split(',') with
+                | [| "1"; "1"; session |] -> (this :> ITmux).ClientAttached session
+                | _ -> false
+            | Error _ -> false
+
+        member this.ListAgentPanes() =
+            match
+                this.Run
+                    [ "list-panes"
+                      "-a"
+                      "-F"
+                      "#{session_name}:#{window_index}.#{pane_index}\t#{@agent_id}\t#{@agent_cli}" ]
+            with
+            | Error _ -> []
+            | Ok out ->
+                out.Split('\n')
+                |> Array.choose (fun line ->
+                    match line.TrimEnd().Split('\t') with
+                    | [| pane; agentId; cli |] when agentId <> "" ->
+                        Some(pane, agentId, (if cli = "" then None else Some cli))
+                    | [| pane; agentId |] when agentId <> "" -> Some(pane, agentId, None)
+                    | _ -> None)
+                |> List.ofArray

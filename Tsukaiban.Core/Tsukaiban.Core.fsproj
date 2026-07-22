@@ -19,6 +19,10 @@
     <Compile Include="IdleFlags.fs" />
     <Compile Include="SpoolIo.fs" />
     <Compile Include="Tmux.fs" />
+    <Compile Include="Logging.fs" />
+    <Compile Include="Delivery.fs" />
+    <Compile Include="AgentCycle.fs" />
+    <Compile Include="Daemon.fs" />
   </ItemGroup>
 
   <ItemGroup>

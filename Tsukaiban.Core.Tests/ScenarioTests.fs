@@ -1,0 +1,268 @@
+module Tsukaiban.Core.ScenarioTests
+
+open System
+open System.IO
+open System.Threading.Tasks
+open Xunit
+open Tsukaiban.Core
+
+/// Records every send instead of touching tmux. Panes always exist; no human
+/// is attached unless configured.
+type FakeTmux() =
+    member val Sends = ResizeArray<string * string>() with get
+    member val UserFacingPanes: Set<string> = Set.empty with get, set
+    member val CaptureContent = "" with get, set
+
+    interface ITmux with
+        member this.SendLiteral(pane, text) =
+            this.Sends.Add(pane, $"literal:{text}")
+            Ok()
+
+        member this.SendKey(pane, key) =
+            this.Sends.Add(pane, $"key:{key}")
+            Ok()
+
+        member this.CapturePane(_) = Ok this.CaptureContent
+        member _.PaneExists(_) = true
+        member _.GetPaneOption(_, _) = None
+        member _.ClientAttached(_) = false
+        member this.IsPaneUserFacing(pane) = Set.contains pane this.UserFacingPanes
+        member _.ListAgentPanes() = []
+
+type private TempRepo() =
+    let root = Path.Combine(Path.GetTempPath(), $"tsukaiban-scenario-{Guid.NewGuid():N}")
+    do Directory.CreateDirectory root |> ignore
+    member _.Root = root
+    member _.Paths = RepoPaths.ofRoot root
+
+    interface IDisposable with
+        member _.Dispose() =
+            try
+                Directory.Delete(root, recursive = true)
+            with _ ->
+                ()
+
+let private agent name =
+    match AgentId.create name with
+    | Ok a -> a
+    | Error e -> failwith e
+
+let private msg id msgType read =
+    { Id = id
+      From = "karo"
+      Content = "content"
+      Type = msgType
+      Read = read
+      Timestamp = "2026-07-22T10:00:00" }
+
+let private nullStdout: string -> unit = fun _ -> ()
+
+let private instantDelay: int -> Task = fun _ -> Task.CompletedTask
+
+type private World(repo: TempRepo) =
+    let tmux = FakeTmux()
+    let logger = Logger(Path.Combine(repo.Root, "logs", "t.jsonl"), stdout = nullStdout)
+    let cfg = { TsukaibanConfig.defaults with IdleFlagDir = Path.Combine(repo.Root, "flags") }
+    let delivery = Delivery(tmux, logger, instantDelay)
+    let cycle = AgentCycle(cfg, repo.Paths, tmux, logger, delivery)
+    let states = StateManager(repo.Paths.StateFile, logger)
+
+    member _.Tmux = tmux
+    member _.Cfg = cfg
+    member _.Cycle = cycle
+    member _.States = states
+
+    member _.WriteInbox(a: AgentId, messages) =
+        let path = RepoPaths.inboxPath repo.Paths a
+        Directory.CreateDirectory(Path.GetDirectoryName path) |> ignore
+        File.WriteAllText(path, InboxYaml.serialize messages)
+
+    member _.ReadInbox(a: AgentId) =
+        match InboxYaml.parse (File.ReadAllText(RepoPaths.inboxPath repo.Paths a)) with
+        | Ok m -> m
+        | Error e -> failwith e
+
+    member _.MakeIdle(a: AgentId) =
+        IdleFlags.touchIdle cfg.IdleFlagDir a |> ignore
+
+let private t0 = DateTimeOffset(2026, 7, 22, 10, 0, 0, TimeSpan.FromHours 9.0)
+
+let private ctx name pane cli mode =
+    { Agent = agent name
+      Pane = pane
+      Cli = cli
+      Mode = mode }
+
+[<Fact>]
+let ``shadow mode never touches tmux`` () : Task =
+    task {
+        use repo = new TempRepo()
+        let w = World repo
+        let a = agent "ashigaru1"
+        w.MakeIdle a
+        w.WriteInbox(a, [ msg "m1" "other_info" false ])
+
+        do! w.Cycle.Run(ctx "ashigaru1" "multiagent:agents.1" Claude Shadow, t0, w.States)
+
+        Assert.Empty(w.Tmux.Sends)
+    }
+
+[<Fact>]
+let ``live idle agent with unread gets the inboxN nudge`` () : Task =
+    task {
+        use repo = new TempRepo()
+        let w = World repo
+        let a = agent "ashigaru1"
+        w.MakeIdle a
+        w.WriteInbox(a, [ msg "m1" "other_info" false; msg "m2" "other_info" false ])
+
+        do! w.Cycle.Run(ctx "ashigaru1" "multiagent:agents.1" Claude Live, t0, w.States)
+
+        let literals = w.Tmux.Sends |> Seq.filter (fun (_, s) -> s.StartsWith "literal:") |> List.ofSeq
+        Assert.Equal<(string * string) list>([ "multiagent:agents.1", "literal:inbox2" ], literals)
+    }
+
+[<Fact>]
+let ``busy agent gets nothing and the timer survives`` () : Task =
+    task {
+        use repo = new TempRepo()
+        let w = World repo
+        let a = agent "ashigaru1"
+        // no idle flag = busy (claude contract)
+        w.WriteInbox(a, [ msg "m1" "other_info" false ])
+
+        do! w.Cycle.Run(ctx "ashigaru1" "multiagent:agents.1" Claude Live, t0, w.States)
+
+        Assert.Empty(w.Tmux.Sends)
+    }
+
+[<Fact>]
+let ``work trigger sends one context reset and only one`` () : Task =
+    task {
+        use repo = new TempRepo()
+        let w = World repo
+        let a = agent "ashigaru1"
+        w.MakeIdle a
+        w.WriteInbox(a, [ msg "m1" "task_assigned" false ])
+        let c = ctx "ashigaru1" "multiagent:agents.1" Claude Live
+
+        do! w.Cycle.Run(c, t0, w.States)
+
+        let resets =
+            w.Tmux.Sends |> Seq.filter (fun (_, s) -> s = "literal:/clear") |> Seq.length
+
+        Assert.Equal(1, resets)
+
+        // Second cycle: NewContextSent is latched, and the pane is force-busy
+        // for 30s after the reset — no second /clear, no nudge into the reset.
+        w.Tmux.Sends.Clear()
+        do! w.Cycle.Run(c, t0.AddSeconds 5.0, w.States)
+        Assert.Empty(w.Tmux.Sends)
+    }
+
+[<Fact>]
+let ``karo never receives an automatic context reset`` () : Task =
+    task {
+        use repo = new TempRepo()
+        let w = World repo
+        let a = agent "karo"
+        w.MakeIdle a
+        w.WriteInbox(a, [ msg "m1" "task_assigned" false ])
+
+        do! w.Cycle.Run(ctx "karo" "multiagent:agents.0" Claude Live, t0, w.States)
+
+        let sent = w.Tmux.Sends |> Seq.map snd |> List.ofSeq
+        Assert.DoesNotContain("literal:/clear", sent)
+        Assert.Contains("literal:inbox1", sent)
+    }
+
+[<Fact>]
+let ``special clear command executes and is consumed`` () : Task =
+    task {
+        use repo = new TempRepo()
+        let w = World repo
+        let a = agent "ashigaru2"
+        w.MakeIdle a
+        w.WriteInbox(a, [ msg "s1" "clear_command" false ])
+
+        do! w.Cycle.Run(ctx "ashigaru2" "multiagent:agents.2" Claude Live, t0, w.States)
+
+        Assert.Contains(("multiagent:agents.2", "literal:/clear"), w.Tmux.Sends)
+        let after = w.ReadInbox a
+        Assert.True((after |> List.find (fun m -> m.Id = "s1")).Read)
+    }
+
+[<Fact>]
+let ``shadow mode leaves specials unconsumed for the legacy watcher`` () : Task =
+    task {
+        use repo = new TempRepo()
+        let w = World repo
+        let a = agent "ashigaru2"
+        w.MakeIdle a
+        w.WriteInbox(a, [ msg "s1" "clear_command" false ])
+
+        do! w.Cycle.Run(ctx "ashigaru2" "multiagent:agents.2" Claude Shadow, t0, w.States)
+
+        Assert.Empty(w.Tmux.Sends)
+        let after = w.ReadInbox a
+        Assert.False((after |> List.find (fun m -> m.Id = "s1")).Read)
+    }
+
+[<Fact>]
+let ``nudge defers while a human is looking at the pane`` () : Task =
+    task {
+        use repo = new TempRepo()
+        let w = World repo
+        let a = agent "ashigaru1"
+        w.MakeIdle a
+        w.Tmux.UserFacingPanes <- Set.ofList [ "multiagent:agents.1" ]
+        w.WriteInbox(a, [ msg "m1" "other_info" false ])
+
+        do! w.Cycle.Run(ctx "ashigaru1" "multiagent:agents.1" Claude Live, t0, w.States)
+
+        Assert.Empty(w.Tmux.Sends)
+    }
+
+[<Fact>]
+let ``metsuke report trigger latches rc1 and releases on read`` () : Task =
+    task {
+        use repo = new TempRepo()
+        let w = World repo
+        let a = agent "metsuke"
+        w.MakeIdle a
+        w.WriteInbox(a, [ msg "r1" "report_received" false ])
+        let c = ctx "metsuke" "multiagent:agents.7" Claude Live
+
+        // Trigger: context reset goes out, r1 recorded as the RC-1 trigger id.
+        do! w.Cycle.Run(c, t0, w.States)
+        Assert.Contains(("multiagent:agents.7", "literal:/clear"), w.Tmux.Sends)
+        Assert.Equal(Some "r1", (w.States.Get a).Escalation.MetsukeTriggerId)
+        Assert.True((w.States.Get a).Escalation.NewContextSent)
+
+        // metsuke reads r1 (QC done) → latch releases → a new report triggers again.
+        w.WriteInbox(a, [ msg "r1" "report_received" true; msg "r2" "report_received" false ])
+        w.MakeIdle a
+        w.Tmux.Sends.Clear()
+        do! w.Cycle.Run(c, t0.AddSeconds 60.0, w.States)
+
+        Assert.Contains(("multiagent:agents.7", "literal:/clear"), w.Tmux.Sends)
+        Assert.Equal(Some "r2", (w.States.Get a).Escalation.MetsukeTriggerId)
+    }
+
+[<Fact>]
+let ``unread cleared resets the escalation timer`` () : Task =
+    task {
+        use repo = new TempRepo()
+        let w = World repo
+        let a = agent "gunshi"
+        w.MakeIdle a
+        w.WriteInbox(a, [ msg "m1" "other_info" false ])
+        let c = ctx "gunshi" "multiagent:agents.8" Claude Live
+
+        do! w.Cycle.Run(c, t0, w.States)
+        Assert.True((w.States.Get a).Escalation.FirstUnreadSeen.IsSome)
+
+        w.WriteInbox(a, [ msg "m1" "other_info" true ])
+        do! w.Cycle.Run(c, t0.AddSeconds 30.0, w.States)
+        Assert.True((w.States.Get a).Escalation.FirstUnreadSeen.IsNone)
+    }

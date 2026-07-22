@@ -84,7 +84,10 @@ module SpoolIo =
         let finalMessages =
             SpoolMerge.applyOverflowProtection SpoolMerge.defaultMaxTotal SpoolMerge.defaultKeepRead result.Merged
 
-        let writeNeeded = not (List.isEmpty result.Accepted) || finalMessages <> inbox
+        // Write only when something was accepted: during shadow/migration the
+        // legacy writer still owns the file, and an overflow-trim-only write
+        // here would fight it. Overflow applies whenever we do write.
+        let writeNeeded = not (List.isEmpty result.Accepted)
 
         let writeResult =
             if writeNeeded then

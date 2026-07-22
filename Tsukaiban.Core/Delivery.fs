@@ -1,0 +1,127 @@
+namespace Tsukaiban.Core
+
+open System
+open System.Threading.Tasks
+
+/// Pane delivery sequences over ITmux, replacing the legacy sleep-tuned
+/// send-keys chains with an observable, retryable procedure (design goal 5).
+/// Timings are the legacy values; the delay function is injectable so fakes
+/// run instantly.
+type Delivery(tmux: ITmux, logger: Logger, ?delay: int -> Task) =
+    let delay = defaultArg delay (fun ms -> Task.Delay ms)
+
+    let agentName (pane: string) =
+        match tmux.GetPaneOption(pane, "@agent_id") with
+        | Some id -> id
+        | None -> pane
+
+    /// Nudge: C-u line clear → literal text → 0.3s → Enter, then capture-verify
+    /// that the text is no longer sitting unsubmitted; up to 2 retries.
+    member _.SendNudge(target: NudgeTarget, text: string, cli: CliType) : Task<Result<unit, string>> =
+        task {
+            let pane = target.Pane
+
+            let fullText =
+                match (CliRules.forCli cli).NudgePrefix with
+                | Some p -> p + text
+                | None -> text
+
+            let attempt () : Task<Result<unit, string>> =
+                task {
+                    match tmux.SendKey(pane, "C-u") with
+                    | Error e -> return Error e
+                    | Ok() ->
+                        match tmux.SendLiteral(pane, fullText) with
+                        | Error e -> return Error e
+                        | Ok() ->
+                            do! delay 300
+                            return tmux.SendKey(pane, "Enter")
+                }
+
+            let verifySubmitted () =
+                match tmux.CapturePane pane with
+                | Error _ -> true // can't observe — assume delivered, as legacy did
+                | Ok content ->
+                    // If the nudge text still sits on the last line, Enter was lost.
+                    let lastLines =
+                        content.TrimEnd().Split('\n') |> Array.rev |> Array.truncate 2
+
+                    lastLines |> Array.exists (fun l -> l.Contains fullText) |> not
+
+            let mutable result = Error "not attempted"
+            let mutable attempts = 0
+
+            while attempts < 3 && (result |> Result.isError || not (verifySubmitted ())) do
+                if attempts > 0 then
+                    do! delay 300
+
+                let! r = attempt ()
+                result <- r
+                attempts <- attempts + 1
+
+            match result with
+            | Ok() -> logger.Info(AgentId.value target.Agent, "nudge", $"sent '{fullText}' (attempts=%d{attempts})")
+            | Error e -> logger.Warn(AgentId.value target.Agent, "nudge-failed", e)
+
+            return result
+        }
+
+    /// Context reset (/clear or /new): 1.0s before Enter, 3s settle after.
+    /// The CommandTarget parameter makes a shogun-pane reset unrepresentable.
+    member _.SendContextReset(target: CommandTarget, cli: CliType) : Task<Result<unit, string>> =
+        task {
+            let pane = CommandTarget.pane target
+
+            let command =
+                match (CliRules.forCli cli).Reset with
+                | SlashClear -> "/clear"
+                | SlashNew -> "/new"
+                | RestartProcess -> "/clear" // copilot relaunch is handled by switch_cli in v1 scope
+
+            match tmux.SendKey(pane, "C-u") with
+            | Error e -> return Error e
+            | Ok() ->
+                match tmux.SendLiteral(pane, command) with
+                | Error e -> return Error e
+                | Ok() ->
+                    do! delay 1000
+
+                    match tmux.SendKey(pane, "Enter") with
+                    | Error e -> return Error e
+                    | Ok() ->
+                        do! delay 3000
+                        logger.Info(AgentId.value (CommandTarget.agent target), "context-reset", command)
+                        return Ok()
+        }
+
+    /// Recovery nudge (Phase2, copilot/kimi): Escape×2 + C-c, then a plain nudge.
+    member this.SendRecoveryNudge(target: CommandTarget, text: string, cli: CliType) : Task<Result<unit, string>> =
+        task {
+            let pane = CommandTarget.pane target
+
+            for key in [ "Escape"; "Escape"; "C-c" ] do
+                tmux.SendKey(pane, key) |> ignore
+                do! delay 300
+
+            let nudgeTarget =
+                { Agent = CommandTarget.agent target
+                  Pane = pane }
+
+            return! this.SendNudge(nudgeTarget, text, cli)
+        }
+
+    /// Special: /model switch (claude/kimi only — callers must have checked
+    /// SupportsModelSwitch; this re-checks and refuses otherwise).
+    member _.SendModelSwitch(target: CommandTarget, cli: CliType, modelArg: string) : Task<Result<unit, string>> =
+        task {
+            if not (CliRules.forCli cli).SupportsModelSwitch then
+                return Error $"cli %s{CliType.name cli} does not support /model"
+            else
+                let pane = CommandTarget.pane target
+
+                match tmux.SendLiteral(pane, $"/model %s{modelArg}") with
+                | Error e -> return Error e
+                | Ok() ->
+                    do! delay 1000
+                    return tmux.SendKey(pane, "Enter")
+        }
