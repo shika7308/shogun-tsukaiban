@@ -13,6 +13,12 @@
     <Compile Include="Escalation.fs" />
     <Compile Include="InboxYaml.fs" />
     <Compile Include="SpoolMerge.fs" />
+    <Compile Include="Config.fs" />
+    <Compile Include="AtomicFile.fs" />
+    <Compile Include="StateStore.fs" />
+    <Compile Include="IdleFlags.fs" />
+    <Compile Include="SpoolIo.fs" />
+    <Compile Include="Tmux.fs" />
   </ItemGroup>
 
   <ItemGroup>
