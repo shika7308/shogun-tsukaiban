@@ -1,0 +1,22 @@
+﻿<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <GenerateDocumentationFile>true</GenerateDocumentationFile>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <Compile Include="Domain.fs" />
+    <Compile Include="CliRules.fs" />
+    <Compile Include="Classification.fs" />
+    <Compile Include="NudgeGates.fs" />
+    <Compile Include="Escalation.fs" />
+    <Compile Include="InboxYaml.fs" />
+    <Compile Include="SpoolMerge.fs" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <PackageReference Include="YamlDotNet" Version="18.1.0" />
+  </ItemGroup>
+
+</Project>
