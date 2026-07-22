@@ -8,7 +8,7 @@
 
 ## ステータス
 
-**設計フェーズ。** 現在は F# コンソールのスケルトンのみ。実装すべき挙動は旧実装の棚卸し仕様書 [docs/spec-legacy-inbox-watcher.md](docs/spec-legacy-inbox-watcher.md) に定義されている。
+**設計確定・実装前。** 現在は F# コンソールのスケルトンのみ。v1 の確定仕様は [docs/design/v1-spec.md](docs/design/v1-spec.md) に定義されている（2026-07-22 合意）。旧実装の挙動詳細は棚卸し仕様書 [docs/spec-legacy-inbox-watcher.md](docs/spec-legacy-inbox-watcher.md) を正とする。
 
 ## 何をするか
 
