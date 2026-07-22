@@ -8,7 +8,9 @@
 
 ## ステータス
 
-**設計確定・実装前。** 現在は F# コンソールのスケルトンのみ。v1 の確定仕様は [docs/design/v1-spec.md](docs/design/v1-spec.md) に定義されている（2026-07-22 合意）。旧実装の挙動詳細は棚卸し仕様書 [docs/spec-legacy-inbox-watcher.md](docs/spec-legacy-inbox-watcher.md) を正とする。
+**実装済み・シャドー運転中（移行段階1）。** デーモンは全エージェントを shadow モード（判断ログのみ・送信なし）で監視し、bash watcher と並走している。v1 の確定仕様は [docs/design/v1-spec.md](docs/design/v1-spec.md)（2026-07-22 合意）、忠実移植からの逸脱は [docs/design/v1-deviations.md](docs/design/v1-deviations.md) を参照。旧実装の挙動詳細は棚卸し仕様書 [docs/spec-legacy-inbox-watcher.md](docs/spec-legacy-inbox-watcher.md) を正とする。
+
+起動は `bash scripts/start-tsukaiban.sh`（publish + shogun セッションの専用 tmux window で前面実行・自動 respawn）。段階切替は `--live-agents ashigaru1,...` / `--all-live`。
 
 ## 何をするか
 
