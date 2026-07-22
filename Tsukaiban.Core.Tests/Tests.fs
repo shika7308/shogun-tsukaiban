@@ -1,4 +1,4 @@
-module Tsukaiban.Core.Tests
+﻿module Tsukaiban.Core.Tests
 
 open System
 open Xunit
@@ -34,7 +34,7 @@ module DomainTests =
     [<InlineData("ashigaru1", "Ashigaru")>]
     [<InlineData("ashigaru7", "Ashigaru")>]
     let ``role derives from agent id`` (id: string) (expected: string) =
-        Assert.Equal(expected, AgentId.role (agent id) |> string)
+        Assert.Equal(expected, AgentId.toRole (agent id) |> string)
 
     [<Fact>]
     let ``empty agent id is rejected`` () =

@@ -371,3 +371,18 @@ let ``fresh heartbeat protects a long-running agent from forced idle`` () : Task
         Assert.False(IdleFlags.isIdle w.Cfg.IdleFlagDir a)
         Assert.Empty(w.Tmux.Sends)
     }
+
+[<Fact>]
+let ``shadow nudge decisions latch the throttle like live sends`` () : Task =
+    task {
+        use repo = new TempRepo()
+        let w = World repo
+        let a = agent "ashigaru6"
+        let c = ctx "ashigaru6" "multiagent:agents.6" Claude Shadow
+        w.MakeIdle a
+        w.WriteInbox(a, [ msg "m1" "other_info" false ])
+
+        do! w.Cycle.Run(c, t0, w.States)
+        Assert.True((w.States.Get a).Throttle.IsSome)
+        Assert.Equal(1, (w.States.Get a).Throttle.Value.LastCount)
+    }

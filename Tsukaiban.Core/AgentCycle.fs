@@ -245,7 +245,7 @@ type AgentCycle(cfg: TsukaibanConfig, paths: RepoPaths, tmux: ITmux, logger: Log
                 return ()
             | Ok messages ->
 
-            let role = AgentId.role ctx.Agent
+            let role = AgentId.toRole ctx.Agent
             let info = Classification.classify role messages
 
             // First observation of pending unread stamps the timer even while
@@ -448,7 +448,13 @@ type AgentCycle(cfg: TsukaibanConfig, paths: RepoPaths, tmux: ITmux, logger: Log
                         match ctx.Mode with
                         | Shadow ->
                             logger.Shadow(name ctx, "nudge", $"would send '%s{text}' (%A{action})")
-                            states.Set(ctx.Agent, state)
+                            // Latch the throttle as if sent — otherwise shadow
+                            // re-decides every cycle and over-reports vs bash.
+                            states.Set(
+                                ctx.Agent,
+                                { state with
+                                    Throttle = Some { LastCount = info.NormalCount; SentAt = now } }
+                            )
                         | Live ->
                             let! result =
                                 match action, CommandTarget.ofNudgeTarget nudgeTarget with

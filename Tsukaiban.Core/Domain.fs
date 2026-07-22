@@ -1,6 +1,7 @@
 namespace Tsukaiban.Core
 
 open System
+open Tsukaiban.Core.Utils
 
 /// Roles derive from agent id naming shared with the parent repo's agent_registry.
 type Role =
@@ -10,27 +11,29 @@ type Role =
     | Metsuke
     | Ashigaru
 
-type AgentId = private AgentId of string
+type [<Struct>] AgentId = private AgentId of string
 
 module AgentId =
+    open System.Text.RegularExpressions
+
+    let private nameRegex = Lazy<Regex>(fun () -> Regex("^[\w-]+$", RegexOptions.Compiled ||| RegexOptions.Singleline))
     let create (raw: string) : Result<AgentId, string> =
-        let s = if isNull raw then "" else raw.Trim()
-        if String.IsNullOrWhiteSpace s then
-            Error "agent id is empty"
-        elif s |> Seq.forall (fun c -> Char.IsLetterOrDigit c || c = '_' || c = '-') |> not then
+        match String.safeTrim raw with
+        | "" -> Error "agent id is empty"
+        | s when not <| nameRegex.Value.IsMatch(s) ->
             Error $"agent id contains invalid characters: %s{s}"
-        else
-            Ok(AgentId s)
+        | s -> Ok(AgentId s)
 
     let value (AgentId s) = s
 
-    let role (AgentId s) =
+    let toRole (AgentId s) =
         match s with
         | "shogun" -> Shogun
         | "karo" -> Karo
         | "gunshi" -> Gunshi
         | "metsuke" -> Metsuke
         | _ -> Ashigaru
+
 
 type CliType =
     | Claude
@@ -42,7 +45,7 @@ type CliType =
 module CliType =
     /// Unknown values fall back to Codex (codex-safe default, per legacy spec).
     let parse (raw: string) =
-        match (if isNull raw then "" else raw.Trim().ToLowerInvariant()) with
+        match (String.safeTrim raw).ToLowerInvariant() with
         | "claude" -> Claude
         | "codex" -> Codex
         | "copilot" -> Copilot
@@ -97,7 +100,7 @@ type CommandTarget = private { agent: AgentId; pane: string }
 
 module CommandTarget =
     let ofNudgeTarget (t: NudgeTarget) : CommandTarget option =
-        match AgentId.role t.Agent with
+        match AgentId.toRole t.Agent with
         | Shogun -> None
         | _ -> Some { agent = t.Agent; pane = t.Pane }
 
