@@ -14,27 +14,27 @@ open YamlDotNet.Serialization.NamingConventions
 module InboxYaml =
     open FsToolkit.ErrorHandling
 
-    /// Mutable class with a parameterless constructor — YamlDotNet cannot
-    /// construct immutable F# records. Domain types enter at toMessage.
-    type MessageDto() =
-        member val Content = "" with get, set
-        member val From = "" with get, set
-        member val Id = "" with get, set
-        member val Read = false with get, set
+    /// CLIMutable gives the record the parameterless constructor and settable
+    /// properties YamlDotNet needs; F# code still sees an immutable record.
+    [<CLIMutable>]
+    type MessageDto =
+        { Content: string
+          From: string
+          Id: string
+          Read: bool
+          [<YamlMember(ScalarStyle = ScalarStyle.SingleQuoted)>]
+          Timestamp: string
+          Type: string }
 
-        [<YamlMember(ScalarStyle = ScalarStyle.SingleQuoted)>]
-        member val Timestamp = "" with get, set
-
-        member val Type = "" with get, set
-
-    type InboxDto() =
-        member val Messages = List<MessageDto>() with get, set
+    [<CLIMutable>]
+    type InboxDto =
+        { Messages: list<MessageDto> }
 
     let private toMessage (dto: MessageDto) =
         result {
             let! id = dto.Id |> MessageId.create
             return
-                { Id = id
+                { Message.Id = id
                   From = dto.From
                   Content = dto.Content
                   Type = dto.Type
@@ -43,13 +43,12 @@ module InboxYaml =
         }
 
     let private toDto (m: Message) : MessageDto =
-        MessageDto(
-            Content = m.Content,
-            From = m.From,
-            Id = (m.Id |> MessageId.value),
-            Read = m.Read,
-            Timestamp = m.Timestamp,
-            Type = m.Type)
+        { MessageDto.Content = m.Content
+          From = m.From
+          Id = (m.Id |> MessageId.value)
+          Read = m.Read
+          Timestamp = m.Timestamp
+          Type = m.Type }
 
     let private deserializer =
         DeserializerBuilder()
@@ -74,7 +73,7 @@ module InboxYaml =
             Error $"inbox yaml parse failed: %s{ex.Message}"
 
     let serialize (messages: Message list) : string =
-        let dto = InboxDto(Messages = List<_>(messages |> Seq.map toDto))
+        let dto = { InboxDto.Messages = messages |> List.map toDto }
         serializer.Serialize(dto)
 
     /// A spool file (queue/spool/{agent}/{msg_id}.yaml) holds exactly one
