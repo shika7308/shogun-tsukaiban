@@ -42,11 +42,11 @@ type StateManager(path: string, logger: Logger) =
     let gate = obj ()
 
     let mutable states =
-        let loaded, warning = StateStore.load path
-
-        warning |> Option.iter (fun w -> logger.Warn("daemon", "state-load", w))
-
-        loaded
+        match StateStore.load path with
+        | Ok s -> s
+        | Error e ->
+            logger.Warn("daemon", "state-load", e)
+            Map.empty
 
     member _.Get(agent: AgentId) : PersistedAgentState =
         lock gate (fun () ->
@@ -159,8 +159,16 @@ type AgentCycle(cfg: TsukaibanConfig, paths: RepoPaths, tmux: ITmux, logger: Log
                     else
                         let agentName = name ctx
 
+                        let hintId =
+                            let raw =
+                                $"""msg_auto_recovery_%s{now.ToString "yyyyMMdd_HHmmss"}_%s{Guid.NewGuid().ToString("N").Substring(0, 8)}"""
+
+                            match MessageId.create raw with
+                            | Ok id -> id
+                            | Error e -> failwith $"auto-recovery hint id rejected: %s{e}"
+
                         let hint =
-                            { Id = $"""msg_auto_recovery_%s{now.ToString "yyyyMMdd_HHmmss"}_%s{Guid.NewGuid().ToString("N").Substring(0, 8)}"""
+                            { Id = hintId
                               From = "inbox_watcher"
                               Content =
                                 $"[auto-recovery] /clear 後の再着手通知。queue/tasks/%s{agentName}.yaml を再読し、assigned タスクを即時再開せよ。"
@@ -169,7 +177,7 @@ type AgentCycle(cfg: TsukaibanConfig, paths: RepoPaths, tmux: ITmux, logger: Log
                               Timestamp = now.ToString "yyyy-MM-ddTHH:mm:ss" }
 
                         match AtomicFile.writeAllText inboxPath (InboxYaml.serialize (messages @ [ hint ])) with
-                        | Ok() -> logger.Info(name ctx, "auto-recovery", hint.Id)
+                        | Ok() -> logger.Info(name ctx, "auto-recovery", hint.Id |> MessageId.value)
                         | Error e -> logger.Error(name ctx, "auto-recovery-write", e)
         }
 
@@ -192,7 +200,7 @@ type AgentCycle(cfg: TsukaibanConfig, paths: RepoPaths, tmux: ITmux, logger: Log
 
             match ctx.Mode, target with
             | Shadow, _ ->
-                logger.Shadow(name ctx, "special", $"would execute %A{cmd} for %s{m.Id}")
+                logger.Shadow(name ctx, "special", $"would execute %A{cmd} for %s{m.Id |> MessageId.value}")
             | Live, None ->
                 // Unrepresentable by type for sends; specials addressed to the
                 // shogun pane are consumed without execution, as legacy did.
@@ -214,7 +222,7 @@ type AgentCycle(cfg: TsukaibanConfig, paths: RepoPaths, tmux: ITmux, logger: Log
                 | SpecialCommand.CliRestart ->
                     // switch_cli.sh delegation is out of the v1 daemon's hands;
                     // surfaced in the log for the operator.
-                    logger.Warn(name ctx, "cli-restart", $"%s{m.Id}: cli_restart not yet automated — operator action needed")
+                    logger.Warn(name ctx, "cli-restart", $"%s{m.Id |> MessageId.value}: cli_restart not yet automated — operator action needed")
         }
 
     member this.Run(ctx: AgentContext, now: DateTimeOffset, states: StateManager) : Task<unit> =

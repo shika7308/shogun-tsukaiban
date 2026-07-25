@@ -12,7 +12,10 @@ open YamlDotNet.Serialization.NamingConventions
 ///   - `read: false` exactly (stop_hook greps this literal)
 ///   - timestamp single-quoted so YAML parsers keep it a string, not a datetime
 module InboxYaml =
+    open FsToolkit.ErrorHandling
 
+    /// Mutable class with a parameterless constructor — YamlDotNet cannot
+    /// construct immutable F# records. Domain types enter at toMessage.
     type MessageDto() =
         member val Content = "" with get, set
         member val From = "" with get, set
@@ -27,16 +30,26 @@ module InboxYaml =
     type InboxDto() =
         member val Messages = List<MessageDto>() with get, set
 
-    let private toMessage (dto: MessageDto) : Message =
-        { Id = dto.Id
-          From = dto.From
-          Content = dto.Content
-          Type = dto.Type
-          Read = dto.Read
-          Timestamp = dto.Timestamp }
+    let private toMessage (dto: MessageDto) =
+        result {
+            let! id = dto.Id |> MessageId.create
+            return
+                { Id = id
+                  From = dto.From
+                  Content = dto.Content
+                  Type = dto.Type
+                  Read = dto.Read
+                  Timestamp = dto.Timestamp }
+        }
 
     let private toDto (m: Message) : MessageDto =
-        MessageDto(Content = m.Content, From = m.From, Id = m.Id, Read = m.Read, Timestamp = m.Timestamp, Type = m.Type)
+        MessageDto(
+            Content = m.Content,
+            From = m.From,
+            Id = (m.Id |> MessageId.value),
+            Read = m.Read,
+            Timestamp = m.Timestamp,
+            Type = m.Type)
 
     let private deserializer =
         DeserializerBuilder()
@@ -56,13 +69,12 @@ module InboxYaml =
             if isNull (box dto) || isNull (box dto.Messages) then
                 Ok []
             else
-                dto.Messages |> Seq.map toMessage |> List.ofSeq |> Ok
+                dto.Messages |> List.ofSeq |> List.traverseResultM toMessage
         with ex ->
             Error $"inbox yaml parse failed: %s{ex.Message}"
 
     let serialize (messages: Message list) : string =
-        let dto = InboxDto()
-        messages |> List.iter (fun m -> dto.Messages.Add(toDto m))
+        let dto = InboxDto(Messages = List<_>(messages |> Seq.map toDto))
         serializer.Serialize(dto)
 
     /// A spool file (queue/spool/{agent}/{msg_id}.yaml) holds exactly one
@@ -73,6 +85,6 @@ module InboxYaml =
 
             if isNull (box dto) then Error "spool yaml is empty"
             elif System.String.IsNullOrWhiteSpace dto.Id then Error "spool message has no id"
-            else Ok(toMessage dto)
+            else toMessage dto
         with ex ->
             Error $"spool yaml parse failed: %s{ex.Message}"

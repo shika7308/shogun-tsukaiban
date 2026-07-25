@@ -9,8 +9,8 @@ open System.IO
 module SpoolIo =
 
     type MergeOutcome =
-        { AcceptedIds: string list
-          DuplicateIds: string list
+        { AcceptedIds: MessageId list
+          DuplicateIds: MessageId list
           /// Unparseable spool files, moved to the malformed/ subdirectory so
           /// they stop being retried but remain as evidence.
           MalformedFiles: string list

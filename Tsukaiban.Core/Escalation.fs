@@ -21,7 +21,7 @@ type EscalationState =
       /// Auto context reset already sent for the current work trigger.
       NewContextSent: bool
       /// RC-1: id of the report_received that triggered metsuke's /clear.
-      MetsukeTriggerId: string option }
+      MetsukeTriggerId: MessageId option }
 
 module EscalationState =
     let initial =
@@ -121,7 +121,7 @@ module Metsuke =
     /// triggered the /clear has left the unread set (= metsuke marked it read
     /// = that QC is done). Tick-independent; new reports arriving mid-QC do
     /// not fire it.
-    let shouldResetNewContext (state: EscalationState) (unreadIds: Set<string>) =
+    let shouldResetNewContext (state: EscalationState) (unreadIds: Set<MessageId>) =
         match state.MetsukeTriggerId with
         | Some id -> not (unreadIds.Contains id)
         | None -> false

@@ -19,7 +19,7 @@ module SpoolMerge =
         let accepted, duplicates, _ =
             incoming
             |> List.fold
-                (fun (accepted, duplicates, seen: Set<string>) m ->
+                (fun (accepted, duplicates, seen: Set<MessageId>) m ->
                     if Set.contains m.Id seen then
                         (accepted, m :: duplicates, seen)
                     else

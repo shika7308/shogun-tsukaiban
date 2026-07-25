@@ -20,66 +20,69 @@ module PersistedAgentState =
 /// The inbox YAML is always the authority: a missing or corrupt state file
 /// degrades to a fresh state, never to a crash (v1-spec §6.2).
 module StateStore =
+    open System.Text.Json.Serialization
 
-    type ThrottleDto() =
-        member val LastCount = 0 with get, set
-        member val SentAt = DateTimeOffset.MinValue with get, set
+    type ThrottleDto =
+        { LastCount: int
+          SentAt: DateTimeOffset }
 
-    type AgentDto() =
-        member val FirstUnreadSeen = Nullable<DateTimeOffset>() with get, set
-        member val LastResetSentAt = Nullable<DateTimeOffset>() with get, set
-        member val NewContextSent = false with get, set
-        member val MetsukeTriggerId: string = null with get, set
-        member val Throttle: ThrottleDto = Unchecked.defaultof<ThrottleDto> with get, set
+    type AgentDto =
+        { FirstUnreadSeen: Option<DateTimeOffset>
+          LastResetSentAt: Option<DateTimeOffset>
+          NewContextSent: bool
+          MetsukeTriggerId: Option<MessageId>
+          Throttle: Option<ThrottleDto> }
 
     let private jsonOptions =
-        JsonSerializerOptions(WriteIndented = true, PropertyNamingPolicy = JsonNamingPolicy.CamelCase)
+        let options =
+            JsonSerializerOptions(WriteIndented = true, PropertyNamingPolicy = JsonNamingPolicy.CamelCase)
+        options.Converters.Add(JsonFSharpConverter())
+        options
 
     let private toDto (s: PersistedAgentState) : AgentDto =
+        let throttle =
+            match s.Throttle with
+            | Some t -> Some <| { ThrottleDto.LastCount = t.LastCount; SentAt = t.SentAt }
+            | None -> None
         let dto =
-            AgentDto(
-                FirstUnreadSeen = Option.toNullable s.Escalation.FirstUnreadSeen,
-                LastResetSentAt = Option.toNullable s.Escalation.LastResetSentAt,
-                NewContextSent = s.Escalation.NewContextSent,
-                MetsukeTriggerId = Option.toObj s.Escalation.MetsukeTriggerId
-            )
+            { AgentDto.FirstUnreadSeen = s.Escalation.FirstUnreadSeen
+              LastResetSentAt = s.Escalation.LastResetSentAt
+              NewContextSent = s.Escalation.NewContextSent
+              MetsukeTriggerId = s.Escalation.MetsukeTriggerId
+              Throttle = throttle }
 
-        match s.Throttle with
-        | Some t -> dto.Throttle <- ThrottleDto(LastCount = t.LastCount, SentAt = t.SentAt)
-        | None -> ()
 
         dto
 
     let private ofDto (dto: AgentDto) : PersistedAgentState =
         { Escalation =
-            { FirstUnreadSeen = Option.ofNullable dto.FirstUnreadSeen
-              LastResetSentAt = Option.ofNullable dto.LastResetSentAt
+            { FirstUnreadSeen = dto.FirstUnreadSeen
+              LastResetSentAt = dto.LastResetSentAt
               NewContextSent = dto.NewContextSent
-              MetsukeTriggerId = Option.ofObj dto.MetsukeTriggerId }
+              MetsukeTriggerId = dto.MetsukeTriggerId }
           Throttle =
-            if isNull (box dto.Throttle) then
-                None
-            else
-                Some
-                    { LastCount = dto.Throttle.LastCount
-                      SentAt = dto.Throttle.SentAt } }
+            dto.Throttle
+            |> Option.map (fun throttle ->
+                { LastCount = throttle.LastCount
+                  SentAt = throttle.SentAt } )
+        }
 
     /// Missing or unreadable state degrades to empty — the daemon rebuilds
     /// from the inbox YAML, which is the authority.
-    let load (path: string) : Map<string, PersistedAgentState> * string option =
+    let load (path: string) : Result<Map<string, PersistedAgentState>, string> =
         if not (File.Exists path) then
-            Map.empty, None
+            Ok Map.empty
         else
             try
                 let json = File.ReadAllText path
                 let dict = JsonSerializer.Deserialize<Dictionary<string, AgentDto>>(json, jsonOptions)
 
                 if isNull (box dict) then
-                    Map.empty, Some $"state file %s{path} was empty — starting fresh"
+                    Error $"state file %s{path} was empty — starting fresh"
                 else
-                    dict |> Seq.map (fun kv -> kv.Key, ofDto kv.Value) |> Map.ofSeq, None
+                    dict |> Seq.map (fun kv -> kv.Key, ofDto kv.Value) |> Map.ofSeq |> Ok
             with ex ->
-                Map.empty, Some $"state file %s{path} unreadable (%s{ex.Message}) — starting fresh"
+                Error $"state file %s{path} unreadable (%s{ex.Message}) — starting fresh"
 
     let save (path: string) (states: Map<string, PersistedAgentState>) : Result<unit, string> =
         let dict = Dictionary<string, AgentDto>()

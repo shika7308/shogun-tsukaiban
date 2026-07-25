@@ -20,9 +20,8 @@ module AgentId =
     let create (raw: string) : Result<AgentId, string> =
         match String.safeTrim raw with
         | "" -> Error "agent id is empty"
-        | s when not <| nameRegex.Value.IsMatch(s) ->
-            Error $"agent id contains invalid characters: %s{s}"
-        | s -> Ok(AgentId s)
+        | s & String.IsMatch nameRegex.Value -> Ok(AgentId s)
+        | s -> Error $"agent id contains invalid characters: %s{s}"
 
     let value (AgentId s) = s
 
@@ -61,10 +60,24 @@ module CliType =
         | Kimi -> "kimi"
         | OpenCode -> "opencode"
 
+type [<Struct>] MessageId = private MessageId of string
+
+/// Deliberately lenient (non-empty only): the inbox YAML is an external
+/// contract hand-edited by humans and agents, and one unusual id must not
+/// make the whole inbox unparseable — the daemon degrades, never wedges
+/// (v1-spec §6.2). Ids round-trip verbatim.
+module MessageId =
+    let create (raw: string) : Result<MessageId, string> =
+        match String.safeTrim raw with
+        | "" -> Error "message id is empty"
+        | s -> Ok(MessageId s)
+
+    let value (MessageId s) = s
+
 /// One inbox message. Field set is the external contract of queue/inbox/{agent}.yaml.
 /// Timestamp is kept verbatim as a string to round-trip the legacy format exactly.
 type Message =
-    { Id: string
+    { Id: MessageId
       From: string
       Content: string
       Type: string

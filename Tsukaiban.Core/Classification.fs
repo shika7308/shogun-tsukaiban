@@ -9,7 +9,7 @@ type UnreadInfo =
       Normals: Message list
       HasWorkTrigger: bool
       /// Unread report_received ids, oldest first (metsuke per-QC reset detection, RC-1).
-      ReportIds: string list }
+      ReportIds: MessageId list }
 
 module Classification =
     let classify (role: Role) (messages: Message list) : UnreadInfo =
@@ -32,4 +32,4 @@ module Classification =
           ReportIds =
             unread
             |> List.filter (fun m -> m.Type = "report_received")
-            |> List.map (fun m -> m.Id) }
+            |> List.map _.Id }

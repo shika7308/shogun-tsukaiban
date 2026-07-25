@@ -5,13 +5,18 @@ open System.IO
 open Xunit
 open Tsukaiban.Core
 
-let private agent name =
-    match AgentId.create name with
-    | Ok a -> a
-    | Error e -> failwith e
+module private Result =
+    let inline get (r: Result<'a, 'b>) =
+        match r with
+        | Ok a -> a
+        | Error b -> failwith (sprintf "%A" b)
+
+let private messageId = MessageId.create >> Result.get
+
+let private agent = AgentId.create >> Result.get
 
 let private msg id read =
-    { Id = id
+    { Id = messageId id
       From = "karo"
       Content = "test content"
       Type = "task_assigned"
@@ -104,7 +109,7 @@ module StateStoreTests =
                   { FirstUnreadSeen = Some t0
                     LastResetSentAt = Some(t0.AddSeconds 300.0)
                     NewContextSent = true
-                    MetsukeTriggerId = Some "msg_r1" }
+                    MetsukeTriggerId = Some <| messageId "msg_r1" }
                 Throttle = Some { LastCount = 3; SentAt = t0 } } ]
 
     [<Fact>]
@@ -115,25 +120,24 @@ module StateStoreTests =
         match StateStore.save path sample with
         | Error e -> failwith e
         | Ok() ->
-            let loaded, warning = StateStore.load path
-            Assert.Equal<Map<string, PersistedAgentState>>(sample, loaded)
-            Assert.Equal(None, warning)
+            let loaded = StateStore.load path
+            Assert.True(loaded.IsOk)
+            Assert.Equal<Map<_, _>>(sample, loaded |> Result.get)
 
     [<Fact>]
     let ``missing file loads as empty without warning`` () =
         use dir = new TempDir()
-        let loaded, warning = StateStore.load (dir.Sub "absent.json")
-        Assert.True(Map.isEmpty loaded)
-        Assert.Equal(None, warning)
+        let loaded = StateStore.load (dir.Sub "absent.json")
+        Assert.True(loaded.IsOk)
+        Assert.True(Map.isEmpty (loaded |> Result.get))
 
     [<Fact>]
     let ``corrupt file degrades to empty with warning`` () =
         use dir = new TempDir()
         let path = dir.Sub "corrupt.json"
         File.WriteAllText(path, "{ not json !!")
-        let loaded, warning = StateStore.load path
-        Assert.True(Map.isEmpty loaded)
-        Assert.True(warning.IsSome)
+        let res = StateStore.load path
+        Assert.True(res.IsError)
 
 // ---------------------------------------------------------------------------
 // Spool collect-and-merge (filesystem end-to-end)
@@ -176,9 +180,9 @@ module SpoolIoTests =
 
             match InboxYaml.parse (File.ReadAllText inbox) with
             | Ok messages ->
-                Assert.Equal<string list>(
-                    [ "msg_20260722_100001_aaaaaaaa"; "msg_20260722_100002_bbbbbbbb" ],
-                    messages |> List.map (fun m -> m.Id)
+                Assert.Equal<MessageId list>(
+                    [ "msg_20260722_100001_aaaaaaaa"; "msg_20260722_100002_bbbbbbbb" ] |> List.map messageId,
+                    messages |> List.map _.Id
                 )
             | Error e -> failwith e
 
@@ -196,7 +200,7 @@ module SpoolIoTests =
         | Error e -> failwith e
         | Ok outcome ->
             Assert.Empty(outcome.AcceptedIds)
-            Assert.Equal<string list>([ "msg_dup" ], outcome.DuplicateIds)
+            Assert.Equal<MessageId list>([ messageId "msg_dup" ], outcome.DuplicateIds)
             Assert.Equal(1, outcome.TotalMessages)
 
     [<Fact>]
@@ -211,7 +215,7 @@ module SpoolIoTests =
         match SpoolIo.mergeSpool spool inbox with
         | Error e -> failwith e
         | Ok outcome ->
-            Assert.Equal<string list>([ "msg_good" ], outcome.AcceptedIds)
+            Assert.Equal<MessageId list>([ messageId "msg_good" ], outcome.AcceptedIds)
             Assert.Single(outcome.MalformedFiles) |> ignore
             Assert.True(File.Exists(Path.Combine(spool, "malformed", "broken.yaml")))
             Assert.Empty(Directory.GetFiles(spool, "*.yaml"))
@@ -242,7 +246,7 @@ module SpoolIoTests =
         | Error e -> failwith e
         | Ok _ ->
             match InboxYaml.parse (File.ReadAllText inbox) with
-            | Ok messages -> Assert.Equal<string list>([ "msg_old"; "msg_new" ], messages |> List.map (fun m -> m.Id))
+            | Ok messages -> Assert.Equal<MessageId list>([ "msg_old"; "msg_new" ] |> List.map messageId, messages |> List.map (fun m -> m.Id))
             | Error e -> failwith e
 
 // ---------------------------------------------------------------------------

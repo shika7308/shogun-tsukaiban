@@ -4,13 +4,19 @@ open System
 open Xunit
 open Tsukaiban.Core
 
-let private agent name =
-    match AgentId.create name with
-    | Ok a -> a
-    | Error e -> failwith e
+
+module private Result =
+    let inline get (r: Result<'a, 'b>) =
+        match r with
+        | Ok a -> a
+        | Error b -> failwith (sprintf "%A" b)
+
+let private messageId = MessageId.create >> Result.get
+
+let private agent = AgentId.create >> Result.get
 
 let private msg id msgType read =
-    { Id = id
+    { Id = messageId id
       From = "karo"
       Content = "test content"
       Type = msgType
@@ -73,11 +79,11 @@ module ClassificationTests =
         let info =
             Classification.classify
                 Ashigaru
-                [ msg "m1" "task_assigned" false
-                  msg "m2" "clear_command" false
-                  msg "m3" "model_switch" false
-                  msg "m4" "cli_restart" false
-                  msg "m5" "report_received" true ]
+                [ msg "msg_m1" "task_assigned" false
+                  msg "msg_m2" "clear_command" false
+                  msg "msg_m3" "model_switch" false
+                  msg "msg_m4" "cli_restart" false
+                  msg "msg_m5" "report_received" true ]
 
         Assert.Equal(1, info.NormalCount)
         Assert.Equal(3, List.length info.Specials)
@@ -85,7 +91,7 @@ module ClassificationTests =
 
     [<Fact>]
     let ``report_received is a work trigger for metsuke only`` () =
-        let messages = [ msg "m1" "report_received" false ]
+        let messages = [ msg "msg_m1" "report_received" false ]
         Assert.True((Classification.classify Metsuke messages).HasWorkTrigger)
         Assert.False((Classification.classify Ashigaru messages).HasWorkTrigger)
         Assert.False((Classification.classify Karo messages).HasWorkTrigger)
@@ -95,16 +101,16 @@ module ClassificationTests =
         let info =
             Classification.classify
                 Metsuke
-                [ msg "r1" "report_received" false
-                  msg "x" "task_assigned" false
-                  msg "r2" "report_received" false ]
+                [ msg "msg_r1" "report_received" false
+                  msg "msg_x" "task_assigned" false
+                  msg "msg_r2" "report_received" false ]
 
-        Assert.Equal<string list>([ "r1"; "r2" ], info.ReportIds)
+        Assert.Equal<MessageId list>([ messageId "msg_r1"; messageId "msg_r2" ], info.ReportIds)
 
     [<Fact>]
     let ``read messages are ignored entirely`` () =
         let info =
-            Classification.classify Ashigaru [ msg "m1" "task_assigned" true; msg "m2" "clear_command" true ]
+            Classification.classify Ashigaru [ msg "msg_m1" "task_assigned" true; msg "msg_m2" "clear_command" true ]
 
         Assert.Equal(0, info.NormalCount)
         Assert.Empty(info.Specials)
@@ -287,11 +293,11 @@ module EscalationTests =
     let ``rc1 resets new-context only when the trigger id leaves the unread set`` () =
         let state =
             { EscalationState.initial with
-                MetsukeTriggerId = Some "r1"
+                MetsukeTriggerId = Some <| messageId "msg_r1"
                 NewContextSent = true }
 
-        Assert.False(Metsuke.shouldResetNewContext state (Set.ofList [ "r1"; "r2" ]))
-        Assert.True(Metsuke.shouldResetNewContext state (Set.ofList [ "r2"; "r3" ]))
+        Assert.False(Metsuke.shouldResetNewContext state (Set.ofList [ messageId "msg_r1"; messageId "msg_r2" ]))
+        Assert.True(Metsuke.shouldResetNewContext state (Set.ofList [ messageId "msg_r2"; messageId "msg_r3" ]))
         Assert.False(Metsuke.shouldResetNewContext EscalationState.initial Set.empty)
 
     [<Fact>]
@@ -357,7 +363,7 @@ module InboxYamlTests =
     let ``parses the legacy pyyaml format`` () =
         match InboxYaml.parse legacySample with
         | Ok [ m ] ->
-            Assert.Equal("msg_20260720_101422_7aa75363", m.Id)
+            Assert.Equal(messageId "msg_20260720_101422_7aa75363", m.Id)
             Assert.Equal("karo", m.From)
             Assert.False(m.Read)
             Assert.Equal("2026-07-20T10:14:22", m.Timestamp)
@@ -369,7 +375,7 @@ module InboxYamlTests =
     let ``serialization keeps the contract literals`` () =
         let yaml =
             InboxYaml.serialize
-                [ { Id = "msg_x"
+                [ { Id = messageId "msg_x"
                     From = "karo"
                     Content = "hello"
                     Type = "task_assigned"
@@ -383,13 +389,34 @@ module InboxYamlTests =
     [<Fact>]
     let ``round-trip preserves messages`` () =
         let original =
-            [ msg "m1" "task_assigned" false
-              { msg "m2" "report_received" true with
+            [ msg "msg_m1" "task_assigned" false
+              { msg "msg_m2" "report_received" true with
                   Content = "multi\nline: with 'quotes' and ''' marks" } ]
 
         match InboxYaml.parse (InboxYaml.serialize original) with
         | Ok parsed -> Assert.Equal<Message list>(original, parsed)
         | Error e -> failwith e
+
+    [<Fact>]
+    let ``non msg-prefixed ids are accepted and round-trip verbatim`` () =
+        // The inbox is hand-edited by humans and agents; an unusual id must
+        // not make the whole file unparseable (v1-spec §6.2 degrade rule).
+        let yaml = legacySample.Replace("msg_20260720_101422_7aa75363", "m1")
+
+        match InboxYaml.parse yaml with
+        | Ok [ m ] ->
+            Assert.Equal(messageId "m1", m.Id)
+            Assert.Contains("id: m1", InboxYaml.serialize [ m ])
+        | Ok other -> failwith $"expected 1 message, got %d{List.length other}"
+        | Error e -> failwith e
+
+    [<Fact>]
+    let ``empty message id fails the parse`` () =
+        let yaml = legacySample.Replace("msg_20260720_101422_7aa75363", "''")
+
+        match InboxYaml.parse yaml with
+        | Error e -> Assert.Contains("message id is empty", e)
+        | Ok _ -> failwith "expected parse error for empty id"
 
     [<Fact>]
     let ``empty inbox parses to empty list`` () =
@@ -412,8 +439,8 @@ module SpoolMergeTests =
 
     [<Fact>]
     let ``duplicate ids are dropped even replayed 222 times`` () =
-        let inbox = [ msg "a" "task_assigned" true ]
-        let replayed = List.replicate 222 (msg "dup" "task_assigned" false)
+        let inbox = [ msg "msg_a" "task_assigned" true ]
+        let replayed = List.replicate 222 (msg "msg_dup" "task_assigned" false)
         let result = SpoolMerge.merge inbox replayed
 
         Assert.Equal(2, List.length result.Merged)
@@ -422,21 +449,21 @@ module SpoolMergeTests =
 
     [<Fact>]
     let ``merging a message already in the inbox is a no-op`` () =
-        let existing = msg "a" "task_assigned" false
+        let existing = msg "msg_a" "task_assigned" false
         let result = SpoolMerge.merge [ existing ] [ { existing with Content = "changed" } ]
         Assert.Equal<Message list>([ existing ], result.Merged)
         Assert.Empty(result.Accepted)
 
     [<Fact>]
     let ``distinct new messages are appended in order`` () =
-        let result = SpoolMerge.merge [ msg "a" "x" true ] [ msg "b" "x" false; msg "c" "x" false ]
+        let result = SpoolMerge.merge [ msg "msg_a" "x" true ] [ msg "msg_b" "x" false; msg "msg_c" "x" false ]
 
-        Assert.Equal<string list>([ "a"; "b"; "c" ], result.Merged |> List.map (fun m -> m.Id))
+        Assert.Equal<MessageId list>([ "msg_a"; "msg_b"; "msg_c" ] |> List.map messageId, result.Merged |> List.map _.Id)
 
     [<Fact>]
     let ``overflow keeps all unread and trims only read`` () =
-        let unread = [ for i in 1..40 -> msg $"u%d{i}" "x" false ]
-        let read = [ for i in 1..40 -> msg $"r%d{i}" "x" true ]
+        let unread = [ for i in 1..40 -> msg $"msg_u%d{i}" "x" false ]
+        let read = [ for i in 1..40 -> msg $"msg_r%d{i}" "x" true ]
 
         let kept =
             SpoolMerge.applyOverflowProtection SpoolMerge.defaultMaxTotal SpoolMerge.defaultKeepRead (read @ unread)
@@ -444,11 +471,11 @@ module SpoolMergeTests =
         Assert.Equal(40, kept |> List.filter (fun m -> not m.Read) |> List.length)
         let keptRead = kept |> List.filter (fun m -> m.Read) |> List.map (fun m -> m.Id)
         Assert.Equal(30, List.length keptRead)
-        Assert.Equal<string list>([ for i in 11..40 -> $"r%d{i}" ], keptRead)
+        Assert.Equal<MessageId list>([ for i in 11..40 -> messageId $"msg_r%d{i}" ], keptRead)
 
     [<Fact>]
     let ``under the limit nothing is trimmed`` () =
-        let messages = [ for i in 1..50 -> msg $"m%d{i}" "x" (i % 2 = 0) ]
+        let messages = [ for i in 1..50 -> msg $"msg_m%d{i}" "x" (i % 2 = 0) ]
 
         Assert.Equal<Message list>(
             messages,
