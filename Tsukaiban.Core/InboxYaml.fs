@@ -34,22 +34,26 @@ module InboxYaml =
         result {
             let! id = dto.Id |> MessageId.create
             let! from = dto.From |> Sender.create
+            let content = dto.Content |> MessageContent.create
+            let msgType = dto.Type |> MessageType.create
+            let msgRead = dto.Read |> MessageRead.create
+            let ts = dto.Timestamp |> Timestamp.create
             return
                 { Message.Id = id
                   From = from
-                  Content = dto.Content
-                  Type = dto.Type
-                  Read = dto.Read
-                  Timestamp = dto.Timestamp }
+                  Content = content
+                  Type = msgType
+                  Read = msgRead
+                  Timestamp = ts }
         }
 
     let private toDto (m: Message) : MessageDto =
-        { MessageDto.Content = m.Content
+        { MessageDto.Content = m.Content |> MessageContent.value
           From = m.From |> Sender.value
           Id = m.Id |> MessageId.value
-          Read = m.Read
-          Timestamp = m.Timestamp
-          Type = m.Type }
+          Read = m.Read |> MessageRead.value
+          Timestamp = m.Timestamp |> Timestamp.value
+          Type = m.Type |> MessageType.value }
 
     let private deserializer =
         DeserializerBuilder()
@@ -69,7 +73,7 @@ module InboxYaml =
             if isNull (box dto) || isNull (box dto.Messages) then
                 Ok []
             else
-                dto.Messages |> List.ofSeq |> List.traverseResultM toMessage
+                dto.Messages |> List.traverseResultM toMessage
         with ex ->
             Error $"inbox yaml parse failed: %s{ex.Message}"
 

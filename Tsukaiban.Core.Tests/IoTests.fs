@@ -18,10 +18,10 @@ let private sender = Sender.create >> Result.get
 let private msg id read =
     { Id = messageId id
       From = sender "karo"
-      Content = "test content"
-      Type = "task_assigned"
-      Read = read
-      Timestamp = "2026-07-22T10:00:00" }
+      Content = MessageContent.create "test content"
+      Type = MessageType.create "task_assigned"
+      Read = MessageRead.create read
+      Timestamp = Timestamp.create "2026-07-22T10:00:00" }
 
 /// Disposable temp directory for filesystem tests.
 type private TempDir() =

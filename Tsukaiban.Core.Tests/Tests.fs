@@ -18,10 +18,10 @@ let private sender = Sender.create >> Result.get
 let private msg id msgType read =
     { Id = messageId id
       From = sender "karo"
-      Content = "test content"
-      Type = msgType
-      Read = read
-      Timestamp = "2026-07-22T10:00:00" }
+      Content = MessageContent.create "test content"
+      Type = MessageType.create msgType
+      Read = MessageRead.create read
+      Timestamp = Timestamp.create "2026-07-22T10:00:00" }
 
 let private t0 = DateTimeOffset(2026, 7, 22, 10, 0, 0, TimeSpan.FromHours 9.0)
 let private plus (seconds: int) = t0.AddSeconds(float seconds)
@@ -365,9 +365,9 @@ module InboxYamlTests =
         | Ok [ m ] ->
             Assert.Equal(messageId "msg_20260720_101422_7aa75363", m.Id)
             Assert.Equal(sender "karo", m.From)
-            Assert.False(m.Read)
-            Assert.Equal("2026-07-20T10:14:22", m.Timestamp)
-            Assert.Equal("task_assigned", m.Type)
+            Assert.True(m.Read.IsUnread)
+            Assert.Equal("2026-07-20T10:14:22", Timestamp.value m.Timestamp)
+            Assert.Equal(MessageType.TaskAssigned, m.Type)
         | Ok other -> failwith $"expected 1 message, got %d{List.length other}"
         | Error e -> failwith e
 
@@ -377,10 +377,10 @@ module InboxYamlTests =
             InboxYaml.serialize
                 [ { Id = messageId "msg_x"
                     From = sender "karo"
-                    Content = "hello"
-                    Type = "task_assigned"
-                    Read = false
-                    Timestamp = "2026-07-22T10:00:00" } ]
+                    Content = MessageContent.create "hello"
+                    Type = MessageType.create "task_assigned"
+                    Read = MessageRead.create false
+                    Timestamp = Timestamp.create "2026-07-22T10:00:00" } ]
 
         Assert.Contains("read: false", yaml)
         Assert.Contains("timestamp: '2026-07-22T10:00:00'", yaml)
@@ -391,7 +391,7 @@ module InboxYamlTests =
         let original =
             [ msg "msg_m1" "task_assigned" false
               { msg "msg_m2" "report_received" true with
-                  Content = "multi\nline: with 'quotes' and ''' marks" } ]
+                  Content = MessageContent.create "multi\nline: with 'quotes' and ''' marks" } ]
 
         match InboxYaml.parse (InboxYaml.serialize original) with
         | Ok parsed -> Assert.Equal<Message list>(original, parsed)
@@ -407,6 +407,35 @@ module InboxYamlTests =
         | Ok [ m ] ->
             Assert.Equal(messageId "m1", m.Id)
             Assert.Contains("id: m1", InboxYaml.serialize [ m ])
+        | Ok other -> failwith $"expected 1 message, got %d{List.length other}"
+        | Error e -> failwith e
+
+    [<Fact>]
+    let ``unknown message types parse as Other and round-trip verbatim`` () =
+        // Real inboxes carry free-form types (cmd_new, task_progress, …);
+        // they are normal messages, never a parse error (v1-spec §6.2).
+        let yaml = legacySample.Replace("task_assigned", "cmd_new")
+
+        match InboxYaml.parse yaml with
+        | Ok [ m ] ->
+            Assert.Equal(MessageType.Other "cmd_new", m.Type)
+            Assert.Contains("type: cmd_new", InboxYaml.serialize [ m ])
+
+            let info = Classification.classify Karo [ m ]
+            Assert.Equal(1, info.NormalCount)
+            Assert.Empty(info.Specials)
+            Assert.False(info.HasWorkTrigger)
+        | Ok other -> failwith $"expected 1 message, got %d{List.length other}"
+        | Error e -> failwith e
+
+    [<Fact>]
+    let ``unusual timestamps round-trip verbatim`` () =
+        let yaml = legacySample.Replace("'2026-07-20T10:14:22'", "'20260720 101422 JST'")
+
+        match InboxYaml.parse yaml with
+        | Ok [ m ] ->
+            Assert.Equal("20260720 101422 JST", Timestamp.value m.Timestamp)
+            Assert.Contains("timestamp: '20260720 101422 JST'", InboxYaml.serialize [ m ])
         | Ok other -> failwith $"expected 1 message, got %d{List.length other}"
         | Error e -> failwith e
 
@@ -450,7 +479,7 @@ module SpoolMergeTests =
     [<Fact>]
     let ``merging a message already in the inbox is a no-op`` () =
         let existing = msg "msg_a" "task_assigned" false
-        let result = SpoolMerge.merge [ existing ] [ { existing with Content = "changed" } ]
+        let result = SpoolMerge.merge [ existing ] [ { existing with Content = MessageContent.create "changed" } ]
         Assert.Equal<Message list>([ existing ], result.Merged)
         Assert.Empty(result.Accepted)
 
@@ -468,8 +497,8 @@ module SpoolMergeTests =
         let kept =
             SpoolMerge.applyOverflowProtection SpoolMerge.defaultMaxTotal SpoolMerge.defaultKeepRead (read @ unread)
 
-        Assert.Equal(40, kept |> List.filter (fun m -> not m.Read) |> List.length)
-        let keptRead = kept |> List.filter (fun m -> m.Read) |> List.map (fun m -> m.Id)
+        Assert.Equal(40, kept |> List.filter _.Read.IsUnread |> List.length)
+        let keptRead = kept |> List.filter _.Read.IsRead |> List.map (fun m -> m.Id)
         Assert.Equal(30, List.length keptRead)
         Assert.Equal<MessageId list>([ for i in 11..40 -> messageId $"msg_r%d{i}" ], keptRead)
 

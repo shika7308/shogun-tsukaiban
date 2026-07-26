@@ -55,10 +55,10 @@ let private sender = Sender.create >> Result.get
 let private msg id msgType read =
     { Id = messageId id
       From = sender "karo"
-      Content = "content"
-      Type = msgType
-      Read = read
-      Timestamp = "2026-07-22T10:00:00" }
+      Content = MessageContent.create "content"
+      Type = MessageType.create msgType
+      Read = MessageRead.create read
+      Timestamp = Timestamp.create "2026-07-22T10:00:00" }
 
 let private nullStdout: string -> unit = fun _ -> ()
 
@@ -194,7 +194,7 @@ let ``special clear command executes and is consumed`` () : Task =
 
         Assert.Contains(("multiagent:agents.2", "literal:/clear"), w.Tmux.Sends)
         let after = w.ReadInbox a
-        Assert.True((after |> List.find (fun m -> m.Id = messageId "msg_s1")).Read)
+        Assert.True((after |> List.find (fun m -> m.Id = messageId "msg_s1")).Read.IsRead)
     }
 
 [<Fact>]
@@ -210,7 +210,7 @@ let ``shadow mode leaves specials unconsumed for the legacy watcher`` () : Task 
 
         Assert.Empty(w.Tmux.Sends)
         let after = w.ReadInbox a
-        Assert.False((after |> List.find (fun m -> m.Id = messageId "msg_s1")).Read)
+        Assert.False((after |> List.find (fun m -> m.Id = messageId "msg_s1")).Read.IsRead)
     }
 
 [<Fact>]
@@ -289,10 +289,10 @@ let ``live context reset is followed by startup prompt and auto-recovery hint`` 
 
         let hints =
             w.ReadInbox a
-            |> List.filter (fun m -> m.From = sender "inbox_watcher" && m.Content.Contains "[auto-recovery]")
+            |> List.filter (fun m -> m.From = sender "inbox_watcher" && (m.Content |> MessageContent.value).Contains "[auto-recovery]")
 
         Assert.Single(hints) |> ignore
-        Assert.False(hints.Head.Read)
+        Assert.True(hints.Head.Read.IsUnread)
     }
 
 [<Fact>]
@@ -308,13 +308,13 @@ let ``auto-recovery hint is not duplicated while one is pending`` () : Task =
         do! w.Cycle.Run(c, t0, w.States)
         // RC-1 latch released, second trigger while the first hint is unread.
         let withHint = w.ReadInbox a
-        w.WriteInbox(a, (withHint |> List.map (fun m -> if m.Id |> MessageId.value = "msg_r1" then { m with Read = true } else m)) @ [ msg "msg_r2" "report_received" false ])
+        w.WriteInbox(a, (withHint |> List.map (fun m -> if m.Id |> MessageId.value = "msg_r1" then { m with Read = MessageRead.create true } else m)) @ [ msg "msg_r2" "report_received" false ])
         w.MakeIdle a
         do! w.Cycle.Run(c, t0.AddSeconds 60.0, w.States)
 
         let hints =
             w.ReadInbox a
-            |> List.filter (fun m -> m.From = sender "inbox_watcher" && m.Content.Contains "[auto-recovery]" && not m.Read)
+            |> List.filter (fun m -> m.From = sender "inbox_watcher" && (m.Content |> MessageContent.value).Contains "[auto-recovery]" && m.Read.IsUnread)
 
         Assert.Single(hints) |> ignore
     }
@@ -333,7 +333,7 @@ let ``auto-recovery is skipped when karo cancelled the task`` () : Task =
         do! w.Cycle.Run(ctx "ashigaru3" "multiagent:agents.3" Claude Live, t0, w.States)
 
         let hints =
-            w.ReadInbox a |> List.filter (fun m -> m.Content.Contains "[auto-recovery]")
+            w.ReadInbox a |> List.filter (fun m -> (m.Content |> MessageContent.value).Contains "[auto-recovery]")
 
         Assert.Empty(hints)
     }

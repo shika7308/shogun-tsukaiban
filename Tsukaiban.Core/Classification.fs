@@ -13,7 +13,7 @@ type UnreadInfo =
 
 module Classification =
     let classify (role: Role) (messages: Message list) : UnreadInfo =
-        let unread = messages |> List.filter (fun m -> not m.Read)
+        let unread = messages |> List.filter _.Read.IsUnread
 
         let specials, normals =
             unread
@@ -31,5 +31,5 @@ module Classification =
           HasWorkTrigger = normals |> List.exists (fun m -> MessageType.isWorkTrigger role m.Type)
           ReportIds =
             unread
-            |> List.filter (fun m -> m.Type = "report_received")
+            |> List.filter (fun m -> m.Type = MessageType.ReportReceived)
             |> List.map _.Id }

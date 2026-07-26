@@ -91,15 +91,11 @@ module Sender =
 
     let value (Sender s) = s
 
-/// One inbox message. Field set is the external contract of queue/inbox/{agent}.yaml.
-/// Timestamp is kept verbatim as a string to round-trip the legacy format exactly.
-type Message =
-    { Id: MessageId
-      From: Sender
-      Content: string
-      Type: string
-      Read: bool
-      Timestamp: string }
+type [<Struct>] MessageContent = private MessageContent of string
+
+module MessageContent =
+    let create (raw: string) = MessageContent raw
+    let value (MessageContent s) = s
 
 [<RequireQualifiedAccess>]
 type SpecialCommand =
@@ -107,18 +103,85 @@ type SpecialCommand =
     | ModelSwitch
     | CliRestart
 
+/// The type set is open on purpose: the inbox carries free-form types
+/// (cmd_new, task_progress, …) beside the ones the daemon acts on. Unknown
+/// types are Other — normal messages that count toward the nudge, never a
+/// parse error (one unusual type must not wedge the inbox, v1-spec §6.2).
+[<RequireQualifiedAccess>]
+type MessageType =
+    | TaskAssigned
+    | ReportReceived
+    | SpecialCommand of SpecialCommand
+    | Other of string
+
 module MessageType =
-    let (|Special|_|) (msgType: string) =
+    let create (raw: string) : MessageType =
+        match raw with
+        | "task_assigned" -> MessageType.TaskAssigned
+        | "report_received" -> MessageType.ReportReceived
+        | "clear_command" -> MessageType.SpecialCommand SpecialCommand.ClearCommand
+        | "model_switch" -> MessageType.SpecialCommand SpecialCommand.ModelSwitch
+        | "cli_restart" -> MessageType.SpecialCommand SpecialCommand.CliRestart
+        | s -> MessageType.Other s
+
+    let value (msgType: MessageType) =
         match msgType with
-        | "clear_command" -> Some SpecialCommand.ClearCommand
-        | "model_switch" -> Some SpecialCommand.ModelSwitch
-        | "cli_restart" -> Some SpecialCommand.CliRestart
+        | MessageType.TaskAssigned -> "task_assigned"
+        | MessageType.ReportReceived -> "report_received"
+        | MessageType.SpecialCommand SpecialCommand.ClearCommand -> "clear_command"
+        | MessageType.SpecialCommand SpecialCommand.ModelSwitch -> "model_switch"
+        | MessageType.SpecialCommand SpecialCommand.CliRestart -> "cli_restart"
+        | MessageType.Other s -> s
+
+    let (|Special|_|) (msgType: MessageType) =
+        match msgType with
+        | MessageType.SpecialCommand cmd -> Some cmd
         | _ -> None
 
     /// task_assigned triggers auto context reset for everyone;
     /// report_received additionally triggers it for metsuke only (1-session-1-QC rule).
-    let isWorkTrigger (role: Role) (msgType: string) =
-        msgType = "task_assigned" || (role = Metsuke && msgType = "report_received")
+    let isWorkTrigger (role: Role) (msgType: MessageType) =
+        msgType = MessageType.TaskAssigned || (role = Metsuke && msgType = MessageType.ReportReceived)
+
+type [<Struct>] MessageRead = private MessageRead of bool with
+    member this.IsRead = let (MessageRead b) = this in b
+    member this.IsUnread = not this.IsRead
+
+module MessageRead =
+    let create raw = MessageRead raw
+    let value (MessageRead b) = b
+
+/// Kept verbatim as a string to round-trip the legacy format exactly
+/// (`'2026-07-20T10:14:22'` — no offset, second precision). The daemon never
+/// does time arithmetic on message timestamps; parse on demand via
+/// tryToDateTimeOffset if that ever changes.
+type [<Struct>] Timestamp = private Timestamp of string
+
+module Timestamp =
+    open System.Globalization
+
+    /// Legacy wire format written by inbox_write.sh and the daemon's own hints.
+    let ofDateTimeOffset (ts: DateTimeOffset) =
+        Timestamp(ts.ToString("yyyy-MM-ddTHH:mm:ss", CultureInfo.InvariantCulture))
+
+    let create (raw: string) = Timestamp raw
+
+    let value (Timestamp s) = s
+
+    let tryToDateTimeOffset (Timestamp s) =
+        match DateTimeOffset.TryParse(s, CultureInfo.InvariantCulture, DateTimeStyles.AssumeLocal) with
+        | true, ts -> Some ts
+        | false, _ -> None
+
+/// One inbox message. Field set is the external contract of queue/inbox/{agent}.yaml.
+/// Timestamp is kept verbatim as a string to round-trip the legacy format exactly.
+type Message =
+    { Id: MessageId
+      From: Sender
+      Content: MessageContent
+      Type: MessageType
+      Read: MessageRead
+      Timestamp: Timestamp }
 
 /// A pane that may receive a plain nudge string. Any agent qualifies, shogun included.
 type NudgeTarget = { Agent: AgentId; Pane: string }

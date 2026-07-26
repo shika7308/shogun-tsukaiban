@@ -155,9 +155,9 @@ type AgentCycle(cfg: TsukaibanConfig, paths: RepoPaths, tmux: ITmux, logger: Log
                         messages
                         |> List.exists (fun m ->
                             m.From = inboxWatcher
-                            && m.Type = "task_assigned"
-                            && not m.Read
-                            && m.Content.Contains "[auto-recovery]")
+                            && m.Type = MessageType.TaskAssigned
+                            && m.Read.IsUnread
+                            && m.Content |> MessageContent.value |> _.Contains("[auto-recovery]"))
 
                     if pendingHint then
                         logger.Info(name ctx, "auto-recovery-skip", "hint already pending")
@@ -174,9 +174,10 @@ type AgentCycle(cfg: TsukaibanConfig, paths: RepoPaths, tmux: ITmux, logger: Log
                               From = inboxWatcher
                               Content =
                                 $"[auto-recovery] /clear 後の再着手通知。queue/tasks/%s{agentName}.yaml を再読し、assigned タスクを即時再開せよ。"
-                              Type = "task_assigned"
-                              Read = false
-                              Timestamp = now.ToString "yyyy-MM-ddTHH:mm:ss" }
+                                |> MessageContent.create
+                              Type = MessageType.TaskAssigned
+                              Read = MessageRead.create false
+                              Timestamp = Timestamp.ofDateTimeOffset now }
 
                         match AtomicFile.writeAllText inboxPath (InboxYaml.serialize (messages @ [ hint ])) with
                         | Ok() -> logger.Info(name ctx, "auto-recovery", hint.Id |> MessageId.value)
@@ -216,7 +217,7 @@ type AgentCycle(cfg: TsukaibanConfig, paths: RepoPaths, tmux: ITmux, logger: Log
                     | Ok() -> do! this.PostResetFollowUp(ctx, target, now)
                     | Error e -> logger.Warn(name ctx, "clear-failed", e)
                 | SpecialCommand.ModelSwitch ->
-                    let! r = delivery.SendModelSwitch(target, ctx.Cli, m.Content)
+                    let! r = delivery.SendModelSwitch(target, ctx.Cli, m.Content |> MessageContent.value)
 
                     match r with
                     | Ok() -> ()
@@ -289,7 +290,7 @@ type AgentCycle(cfg: TsukaibanConfig, paths: RepoPaths, tmux: ITmux, logger: Log
 
                     let updated =
                         messages
-                        |> List.map (fun m -> if Set.contains m.Id consumedIds then { m with Read = true } else m)
+                        |> List.map (fun m -> if Set.contains m.Id consumedIds then { m with Read = MessageRead true } else m)
 
                     match AtomicFile.writeAllText inboxPath (InboxYaml.serialize updated) with
                     | Ok() -> ()

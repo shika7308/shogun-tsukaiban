@@ -41,12 +41,12 @@ module SpoolMerge =
         else
             let readTail =
                 messages
-                |> List.filter (fun m -> m.Read)
+                |> List.filter _.Read.IsRead
                 |> List.rev
                 |> List.truncate keepRead
                 |> Set.ofList
 
-            messages |> List.filter (fun m -> not m.Read || Set.contains m readTail)
+            messages |> List.filter (fun m -> m.Read.IsUnread || Set.contains m readTail)
 
     let defaultMaxTotal = 50
     let defaultKeepRead = 30
