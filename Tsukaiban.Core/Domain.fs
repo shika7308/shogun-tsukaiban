@@ -74,11 +74,28 @@ module MessageId =
 
     let value (MessageId s) = s
 
+type [<Struct>] Sender = private Sender of string
+
+/// Who wrote a message. Deliberately wider than AgentId: infrastructure
+/// (e.g. the legacy inbox_watcher) also sends, and senders are not
+/// addressable — no pane, no inbox, no role. Lenient like MessageId
+/// (non-empty only, round-trips verbatim) so one unusual `from:` cannot
+/// wedge the inbox parse. v2: Sender = Agent of AgentId | Infra of string.
+module Sender =
+    let create (raw: string) : Result<Sender, string> =
+        match String.safeTrim raw with
+        | "" -> Error "sender is empty"
+        | s -> Ok(Sender s)
+
+    let ofAgent (a: AgentId) = Sender(AgentId.value a)
+
+    let value (Sender s) = s
+
 /// One inbox message. Field set is the external contract of queue/inbox/{agent}.yaml.
 /// Timestamp is kept verbatim as a string to round-trip the legacy format exactly.
 type Message =
     { Id: MessageId
-      From: string
+      From: Sender
       Content: string
       Type: string
       Read: bool

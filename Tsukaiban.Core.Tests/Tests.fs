@@ -12,12 +12,12 @@ module private Result =
         | Error b -> failwith (sprintf "%A" b)
 
 let private messageId = MessageId.create >> Result.get
-
-let private agent = AgentId.create >> Result.get
+let private agentId = AgentId.create >> Result.get
+let private sender = Sender.create >> Result.get
 
 let private msg id msgType read =
     { Id = messageId id
-      From = "karo"
+      From = sender "karo"
       Content = "test content"
       Type = msgType
       Read = read
@@ -40,7 +40,7 @@ module DomainTests =
     [<InlineData("ashigaru1", "Ashigaru")>]
     [<InlineData("ashigaru7", "Ashigaru")>]
     let ``role derives from agent id`` (id: string) (expected: string) =
-        Assert.Equal(expected, AgentId.toRole (agent id) |> string)
+        Assert.Equal(expected, AgentId.toRole (agentId id) |> string)
 
     [<Fact>]
     let ``empty agent id is rejected`` () =
@@ -59,13 +59,13 @@ module DomainTests =
 
     [<Fact>]
     let ``command target cannot be built for shogun pane`` () =
-        let t = { Agent = agent "shogun"; Pane = "shogun:main" }
+        let t = { Agent = agentId "shogun"; Pane = "shogun:main" }
         Assert.True((CommandTarget.ofNudgeTarget t).IsNone)
 
     [<Fact>]
     let ``command target is available for every non-shogun agent`` () =
         for name in [ "karo"; "gunshi"; "metsuke"; "ashigaru1" ] do
-            let t = { Agent = agent name; Pane = "multiagent:agents.0" }
+            let t = { Agent = agentId name; Pane = "multiagent:agents.0" }
             Assert.True((CommandTarget.ofNudgeTarget t).IsSome)
 
 // ---------------------------------------------------------------------------
@@ -364,7 +364,7 @@ module InboxYamlTests =
         match InboxYaml.parse legacySample with
         | Ok [ m ] ->
             Assert.Equal(messageId "msg_20260720_101422_7aa75363", m.Id)
-            Assert.Equal("karo", m.From)
+            Assert.Equal(sender "karo", m.From)
             Assert.False(m.Read)
             Assert.Equal("2026-07-20T10:14:22", m.Timestamp)
             Assert.Equal("task_assigned", m.Type)
@@ -376,7 +376,7 @@ module InboxYamlTests =
         let yaml =
             InboxYaml.serialize
                 [ { Id = messageId "msg_x"
-                    From = "karo"
+                    From = sender "karo"
                     Content = "hello"
                     Type = "task_assigned"
                     Read = false

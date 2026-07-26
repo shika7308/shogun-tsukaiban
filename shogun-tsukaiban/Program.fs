@@ -21,7 +21,7 @@ type private Options =
       AllLive: bool }
 
 let private parseArgs (argv: string array) =
-    let rec go opts =
+    let rec go (opts: Options) =
         function
         | [] -> Ok opts
         | "--root" :: path :: rest -> go { opts with Root = Some path } rest

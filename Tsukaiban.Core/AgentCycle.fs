@@ -78,6 +78,11 @@ type AgentCycle(cfg: TsukaibanConfig, paths: RepoPaths, tmux: ITmux, logger: Log
 
     let name (ctx: AgentContext) = AgentId.value ctx.Agent
 
+    /// Legacy watcher identity planted on auto-recovery hints (wire compat).
+    let inboxWatcher =
+        Sender.create "inbox_watcher"
+        |> Result.defaultWith (fun e -> failwith $"inbox_watcher sender rejected: %s{e}")
+
     let idleFlagPresent (ctx: AgentContext) =
         IdleFlags.isIdle cfg.IdleFlagDir ctx.Agent
 
@@ -149,7 +154,7 @@ type AgentCycle(cfg: TsukaibanConfig, paths: RepoPaths, tmux: ITmux, logger: Log
                     let pendingHint =
                         messages
                         |> List.exists (fun m ->
-                            m.From = "inbox_watcher"
+                            m.From = inboxWatcher
                             && m.Type = "task_assigned"
                             && not m.Read
                             && m.Content.Contains "[auto-recovery]")
@@ -160,16 +165,13 @@ type AgentCycle(cfg: TsukaibanConfig, paths: RepoPaths, tmux: ITmux, logger: Log
                         let agentName = name ctx
 
                         let hintId =
-                            let raw =
-                                $"""msg_auto_recovery_%s{now.ToString "yyyyMMdd_HHmmss"}_%s{Guid.NewGuid().ToString("N").Substring(0, 8)}"""
-
-                            match MessageId.create raw with
-                            | Ok id -> id
-                            | Error e -> failwith $"auto-recovery hint id rejected: %s{e}"
+                            $"""msg_auto_recovery_%s{now.ToString "yyyyMMdd_HHmmss"}_%s{Guid.NewGuid().ToString("N").Substring(0, 8)}"""
+                            |> MessageId.create
+                            |> Result.defaultWith (fun e -> failwith $"auto-recovery hint id rejected: %s{e}")
 
                         let hint =
                             { Id = hintId
-                              From = "inbox_watcher"
+                              From = inboxWatcher
                               Content =
                                 $"[auto-recovery] /clear 後の再着手通知。queue/tasks/%s{agentName}.yaml を再読し、assigned タスクを即時再開せよ。"
                               Type = "task_assigned"

@@ -33,9 +33,10 @@ module InboxYaml =
     let private toMessage (dto: MessageDto) =
         result {
             let! id = dto.Id |> MessageId.create
+            let! from = dto.From |> Sender.create
             return
                 { Message.Id = id
-                  From = dto.From
+                  From = from
                   Content = dto.Content
                   Type = dto.Type
                   Read = dto.Read
@@ -44,8 +45,8 @@ module InboxYaml =
 
     let private toDto (m: Message) : MessageDto =
         { MessageDto.Content = m.Content
-          From = m.From
-          Id = (m.Id |> MessageId.value)
+          From = m.From |> Sender.value
+          Id = m.Id |> MessageId.value
           Read = m.Read
           Timestamp = m.Timestamp
           Type = m.Type }

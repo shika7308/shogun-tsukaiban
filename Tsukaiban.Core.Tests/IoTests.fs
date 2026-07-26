@@ -12,12 +12,12 @@ module private Result =
         | Error b -> failwith (sprintf "%A" b)
 
 let private messageId = MessageId.create >> Result.get
-
-let private agent = AgentId.create >> Result.get
+let private agentId = AgentId.create >> Result.get
+let private sender = Sender.create >> Result.get
 
 let private msg id read =
     { Id = messageId id
-      From = "karo"
+      From = sender "karo"
       Content = "test content"
       Type = "task_assigned"
       Read = read
@@ -258,7 +258,7 @@ module IdleFlagTests =
     [<Fact>]
     let ``idle flag present means idle`` () =
         use dir = new TempDir()
-        let a = agent "ashigaru1"
+        let a = agentId "ashigaru1"
         Assert.False(IdleFlags.isIdle dir.Path a)
 
         match IdleFlags.touchIdle dir.Path a with
@@ -267,14 +267,14 @@ module IdleFlagTests =
 
     [<Fact>]
     let ``flag paths follow the legacy naming contract`` () =
-        let a = agent "gunshi"
+        let a = agentId "gunshi"
         Assert.EndsWith("shogun_idle_gunshi", IdleFlags.idleFlagPath "/tmp" a)
         Assert.EndsWith("shogun_heartbeat_gunshi", IdleFlags.heartbeatPath "/tmp" a)
 
     [<Fact>]
     let ``heartbeat freshness follows mtime`` () =
         use dir = new TempDir()
-        let a = agent "ashigaru2"
+        let a = agentId "ashigaru2"
         let now = DateTimeOffset.UtcNow
         Assert.False(IdleFlags.heartbeatFresh dir.Path a now 180)
 

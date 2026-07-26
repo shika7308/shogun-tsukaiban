@@ -49,12 +49,12 @@ module private Result =
         | Error b -> failwith (sprintf "%A" b)
 
 let private messageId = MessageId.create >> Result.get
-
-let private agent = AgentId.create >> Result.get
+let private agentId = AgentId.create >> Result.get
+let private sender = Sender.create >> Result.get
 
 let private msg id msgType read =
     { Id = messageId id
-      From = "karo"
+      From = sender "karo"
       Content = "content"
       Type = msgType
       Read = read
@@ -93,7 +93,7 @@ type private World(repo: TempRepo) =
 let private t0 = DateTimeOffset(2026, 7, 22, 10, 0, 0, TimeSpan.FromHours 9.0)
 
 let private ctx name pane cli mode =
-    { Agent = agent name
+    { Agent = agentId name
       Pane = pane
       Cli = cli
       Mode = mode }
@@ -103,7 +103,7 @@ let ``shadow mode never touches tmux`` () : Task =
     task {
         use repo = new TempRepo()
         let w = World repo
-        let a = agent "ashigaru1"
+        let a = agentId "ashigaru1"
         w.MakeIdle a
         w.WriteInbox(a, [ msg "msg_m1" "other_info" false ])
 
@@ -117,7 +117,7 @@ let ``live idle agent with unread gets the inboxN nudge`` () : Task =
     task {
         use repo = new TempRepo()
         let w = World repo
-        let a = agent "ashigaru1"
+        let a = agentId "ashigaru1"
         w.MakeIdle a
         w.WriteInbox(a, [ msg "msg_m1" "other_info" false; msg "msg_m2" "other_info" false ])
 
@@ -132,7 +132,7 @@ let ``busy agent gets nothing and the timer survives`` () : Task =
     task {
         use repo = new TempRepo()
         let w = World repo
-        let a = agent "ashigaru1"
+        let a = agentId "ashigaru1"
         // no idle flag = busy (claude contract)
         w.WriteInbox(a, [ msg "msg_m1" "other_info" false ])
 
@@ -146,7 +146,7 @@ let ``work trigger sends one context reset and only one`` () : Task =
     task {
         use repo = new TempRepo()
         let w = World repo
-        let a = agent "ashigaru1"
+        let a = agentId "ashigaru1"
         w.MakeIdle a
         w.WriteInbox(a, [ msg "msg_m1" "task_assigned" false ])
         let c = ctx "ashigaru1" "multiagent:agents.1" Claude Live
@@ -170,7 +170,7 @@ let ``karo never receives an automatic context reset`` () : Task =
     task {
         use repo = new TempRepo()
         let w = World repo
-        let a = agent "karo"
+        let a = agentId "karo"
         w.MakeIdle a
         w.WriteInbox(a, [ msg "msg_m1" "task_assigned" false ])
 
@@ -186,7 +186,7 @@ let ``special clear command executes and is consumed`` () : Task =
     task {
         use repo = new TempRepo()
         let w = World repo
-        let a = agent "ashigaru2"
+        let a = agentId "ashigaru2"
         w.MakeIdle a
         w.WriteInbox(a, [ msg "msg_s1" "clear_command" false ])
 
@@ -202,7 +202,7 @@ let ``shadow mode leaves specials unconsumed for the legacy watcher`` () : Task 
     task {
         use repo = new TempRepo()
         let w = World repo
-        let a = agent "ashigaru2"
+        let a = agentId "ashigaru2"
         w.MakeIdle a
         w.WriteInbox(a, [ msg "msg_s1" "clear_command" false ])
 
@@ -218,7 +218,7 @@ let ``nudge defers while a human is looking at the pane`` () : Task =
     task {
         use repo = new TempRepo()
         let w = World repo
-        let a = agent "ashigaru1"
+        let a = agentId "ashigaru1"
         w.MakeIdle a
         w.Tmux.UserFacingPanes <- Set.ofList [ "multiagent:agents.1" ]
         w.WriteInbox(a, [ msg "msg_m1" "other_info" false ])
@@ -233,7 +233,7 @@ let ``metsuke report trigger latches rc1 and releases on read`` () : Task =
     task {
         use repo = new TempRepo()
         let w = World repo
-        let a = agent "metsuke"
+        let a = agentId "metsuke"
         w.MakeIdle a
         w.WriteInbox(a, [ msg "msg_r1" "report_received" false ])
         let c = ctx "metsuke" "multiagent:agents.7" Claude Live
@@ -259,7 +259,7 @@ let ``unread cleared resets the escalation timer`` () : Task =
     task {
         use repo = new TempRepo()
         let w = World repo
-        let a = agent "gunshi"
+        let a = agentId "gunshi"
         w.MakeIdle a
         w.WriteInbox(a, [ msg "msg_m1" "other_info" false ])
         let c = ctx "gunshi" "multiagent:agents.8" Claude Live
@@ -277,7 +277,7 @@ let ``live context reset is followed by startup prompt and auto-recovery hint`` 
     task {
         use repo = new TempRepo()
         let w = World repo
-        let a = agent "ashigaru1"
+        let a = agentId "ashigaru1"
         w.MakeIdle a
         w.WriteInbox(a, [ msg "msg_m1" "task_assigned" false ])
 
@@ -289,7 +289,7 @@ let ``live context reset is followed by startup prompt and auto-recovery hint`` 
 
         let hints =
             w.ReadInbox a
-            |> List.filter (fun m -> m.From = "inbox_watcher" && m.Content.Contains "[auto-recovery]")
+            |> List.filter (fun m -> m.From = sender "inbox_watcher" && m.Content.Contains "[auto-recovery]")
 
         Assert.Single(hints) |> ignore
         Assert.False(hints.Head.Read)
@@ -300,7 +300,7 @@ let ``auto-recovery hint is not duplicated while one is pending`` () : Task =
     task {
         use repo = new TempRepo()
         let w = World repo
-        let a = agent "metsuke"
+        let a = agentId "metsuke"
         let c = ctx "metsuke" "multiagent:agents.7" Claude Live
         w.MakeIdle a
         w.WriteInbox(a, [ msg "msg_r1" "report_received" false ])
@@ -314,7 +314,7 @@ let ``auto-recovery hint is not duplicated while one is pending`` () : Task =
 
         let hints =
             w.ReadInbox a
-            |> List.filter (fun m -> m.From = "inbox_watcher" && m.Content.Contains "[auto-recovery]" && not m.Read)
+            |> List.filter (fun m -> m.From = sender "inbox_watcher" && m.Content.Contains "[auto-recovery]" && not m.Read)
 
         Assert.Single(hints) |> ignore
     }
@@ -324,7 +324,7 @@ let ``auto-recovery is skipped when karo cancelled the task`` () : Task =
     task {
         use repo = new TempRepo()
         let w = World repo
-        let a = agent "ashigaru3"
+        let a = agentId "ashigaru3"
         Directory.CreateDirectory(Path.Combine(repo.Root, "queue", "tasks")) |> ignore
         File.WriteAllText(Path.Combine(repo.Root, "queue", "tasks", "ashigaru3.yaml"), "status: cancelled\n")
         w.MakeIdle a
@@ -343,7 +343,7 @@ let ``stale busy without heartbeat forces the idle flag and the nudge goes out``
     task {
         use repo = new TempRepo()
         let w = World repo
-        let a = agent "ashigaru4"
+        let a = agentId "ashigaru4"
         let c = ctx "ashigaru4" "multiagent:agents.4" Claude Live
         // busy (no idle flag), unread pending; first cycle stamps the timer.
         w.WriteInbox(a, [ msg "msg_m1" "other_info" false ])
@@ -363,7 +363,7 @@ let ``fresh heartbeat protects a long-running agent from forced idle`` () : Task
     task {
         use repo = new TempRepo()
         let w = World repo
-        let a = agent "ashigaru5"
+        let a = agentId "ashigaru5"
         let c = ctx "ashigaru5" "multiagent:agents.5" Claude Live
         w.WriteInbox(a, [ msg "msg_m1" "other_info" false ])
         do! w.Cycle.Run(c, t0, w.States)
@@ -382,7 +382,7 @@ let ``shadow nudge decisions latch the throttle like live sends`` () : Task =
     task {
         use repo = new TempRepo()
         let w = World repo
-        let a = agent "ashigaru6"
+        let a = agentId "ashigaru6"
         let c = ctx "ashigaru6" "multiagent:agents.6" Claude Shadow
         w.MakeIdle a
         w.WriteInbox(a, [ msg "msg_m1" "other_info" false ])
