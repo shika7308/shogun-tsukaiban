@@ -10,14 +10,9 @@ open System.Threading.Tasks
 type Delivery(tmux: ITmux, logger: Logger, ?delay: int -> Task) =
     let delay = defaultArg delay (fun ms -> Task.Delay ms)
 
-    let agentName (pane: string) =
-        match tmux.GetPaneOption(pane, "@agent_id") with
-        | Some id -> id
-        | None -> pane
-
     /// Nudge: C-u line clear → literal text → 0.3s → Enter, then capture-verify
     /// that the text is no longer sitting unsubmitted; up to 2 retries.
-    member _.SendNudge(target: NudgeTarget, text: string, cli: CliType) : Task<Result<unit, string>> =
+    member _.SendNudge(target: Sendee, text: string, cli: CliType) : Task<Result<unit, string>> =
         task {
             let pane = target.Pane
 
@@ -60,17 +55,22 @@ type Delivery(tmux: ITmux, logger: Logger, ?delay: int -> Task) =
                 attempts <- attempts + 1
 
             match result with
-            | Ok() -> logger.Info(AgentId.value target.Agent, "nudge", $"sent '{fullText}' (attempts=%d{attempts})")
-            | Error e -> logger.Warn(AgentId.value target.Agent, "nudge-failed", e)
+            | Ok() -> logger.Info(AgentId.value target.Id, "nudge", $"sent '{fullText}' (attempts=%d{attempts})")
+            | Error e -> logger.Warn(AgentId.value target.Id, "nudge-failed", e)
 
             return result
         }
 
     /// Context reset (/clear or /new): 1.0s before Enter, 3s settle after.
-    /// The CommandTarget parameter makes a shogun-pane reset unrepresentable.
-    member _.SendContextReset(target: CommandTarget, cli: CliType) : Task<Result<unit, string>> =
+    /// Refuses the shogun pane — last line of the "never inject CLI commands
+    /// into the shogun pane" invariant, whatever the caller forgot to check.
+    member _.SendContextReset(target: Sendee, cli: CliType) : Task<Result<unit, string>> =
         task {
-            let pane = CommandTarget.pane target
+            if AgentId.toRole target.Id = Role.Shogun then
+                return Error "refusing context reset for the shogun pane"
+            else
+
+            let pane = target.Pane
 
             let command =
                 match (CliRules.forCli cli).Reset with
@@ -90,24 +90,20 @@ type Delivery(tmux: ITmux, logger: Logger, ?delay: int -> Task) =
                     | Error e -> return Error e
                     | Ok() ->
                         do! delay 3000
-                        logger.Info(AgentId.value (CommandTarget.agent target), "context-reset", command)
+                        logger.Info(AgentId.value (target.Id), "context-reset", command)
                         return Ok()
         }
 
     /// Recovery nudge (Phase2, copilot/kimi): Escape×2 + C-c, then a plain nudge.
-    member this.SendRecoveryNudge(target: CommandTarget, text: string, cli: CliType) : Task<Result<unit, string>> =
+    member this.SendRecoveryNudge(target: Sendee, text: string, cli: CliType) : Task<Result<unit, string>> =
         task {
-            let pane = CommandTarget.pane target
+            let pane = target.Pane
 
             for key in [ "Escape"; "Escape"; "C-c" ] do
                 tmux.SendKey(pane, key) |> ignore
                 do! delay 300
 
-            let nudgeTarget =
-                { Agent = CommandTarget.agent target
-                  Pane = pane }
-
-            return! this.SendNudge(nudgeTarget, text, cli)
+            return! this.SendNudge(target, text, cli)
         }
 
     /// The recovery steps typed into a pane after a context reset. Verbatim
@@ -132,49 +128,46 @@ type Delivery(tmux: ITmux, logger: Logger, ?delay: int -> Task) =
     /// After a context reset: poll for idle (3×5s; proceed anyway if still
     /// busy, as legacy did), dismiss the suggestion UI, then type the recovery
     /// prompt. opencode auto-loads and skips the dismiss prefix.
-    member _.SendStartupPrompt(target: CommandTarget, cli: CliType, isBusy: unit -> bool) : Task<Result<unit, string>> =
+    member _.SendStartupPrompt(target: Sendee, cli: CliType, isBusy: unit -> bool) : Task<Result<unit, string>> =
         task {
-            let pane = CommandTarget.pane target
-            let agent = CommandTarget.agent target
-
             let mutable attempt = 0
 
             while attempt < 3 && isBusy () do
                 do! delay 5000
                 attempt <- attempt + 1
 
-            let prompt = Delivery.StartupPromptText(agent, cli)
+            let prompt = Delivery.StartupPromptText(target.Id, cli)
 
             if cli <> OpenCode then
-                tmux.SendLiteral(pane, "x") |> ignore
+                tmux.SendLiteral(target.Pane, "x") |> ignore
                 do! delay 300
-                tmux.SendKey(pane, "C-u") |> ignore
+                tmux.SendKey(target.Pane, "C-u") |> ignore
                 do! delay 300
 
-            match tmux.SendLiteral(pane, prompt) with
+            match tmux.SendLiteral(target.Pane, prompt) with
             | Error e -> return Error e
             | Ok() ->
                 do! delay 300
 
-                match tmux.SendKey(pane, "Enter") with
+                match tmux.SendKey(target.Pane, "Enter") with
                 | Error e -> return Error e
                 | Ok() ->
-                    logger.Info(AgentId.value agent, "startup-prompt", "sent")
+                    logger.Info(target.Id |> AgentId.value, "startup-prompt", "sent")
                     return Ok()
         }
 
     /// Special: /model switch (claude/kimi only — callers must have checked
     /// SupportsModelSwitch; this re-checks and refuses otherwise).
-    member _.SendModelSwitch(target: CommandTarget, cli: CliType, modelArg: string) : Task<Result<unit, string>> =
+    member _.SendModelSwitch(target: Sendee, cli: CliType, modelArg: string) : Task<Result<unit, string>> =
         task {
-            if not (CliRules.forCli cli).SupportsModelSwitch then
+            if AgentId.toRole target.Id = Role.Shogun then
+                return Error "refusing /model injection for the shogun pane"
+            elif not (CliRules.forCli cli).SupportsModelSwitch then
                 return Error $"cli %s{CliType.name cli} does not support /model"
             else
-                let pane = CommandTarget.pane target
-
-                match tmux.SendLiteral(pane, $"/model %s{modelArg}") with
+                match tmux.SendLiteral(target.Pane, $"/model %s{modelArg}") with
                 | Error e -> return Error e
                 | Ok() ->
                     do! delay 1000
-                    return tmux.SendKey(pane, "Enter")
+                    return tmux.SendKey(target.Pane, "Enter")
         }

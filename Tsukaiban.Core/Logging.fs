@@ -4,6 +4,14 @@ open System
 open System.IO
 open System.Text.Json
 
+[<RequireQualifiedAccess>]
+type LogEvent =
+    | None
+    | Info of agent: string * event: string * detail: string
+    | Warn of agent: string * event: string * detail: string
+    | Error of agent: string * event: string * detail: string
+    | Shadow of agent: string * event: string * detail: string
+
 /// Dual logging (v1-spec §7.2): a terse human-readable line to stdout (the
 /// pane the lord glances at) and a structured JSONL record to a single file
 /// with size-based self-rotation. Log failure never takes the broker down.
@@ -69,3 +77,13 @@ type Logger(logPath: string, ?maxBytes: int64, ?generations: int, ?stdout: strin
     /// Shadow-run decisions get their own level so the equivalence tooling
     /// can filter them (v1-spec §8 stage 1).
     member this.Shadow(agent, event, detail) = this.Log("shadow", agent, event, detail)
+
+
+module Logger =
+    let inline log (logger: Logger) (event: LogEvent) =
+        match event with
+        | LogEvent.None -> ()
+        | LogEvent.Info (agent, event, detail) -> logger.Info(agent, event, detail)
+        | LogEvent.Warn (agent, event, detail) -> logger.Warn(agent, event, detail)
+        | LogEvent.Error (agent, event, detail) -> logger.Error(agent, event, detail)
+        | LogEvent.Shadow (agent, event, detail) -> logger.Shadow(agent, event, detail)

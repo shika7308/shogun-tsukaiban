@@ -15,18 +15,18 @@ type FakeTmux() =
 
     interface ITmux with
         member this.SendLiteral(pane, text) =
-            this.Sends.Add(pane, $"literal:{text}")
+            this.Sends.Add(Pane.value pane, $"literal:{text}")
             Ok()
 
         member this.SendKey(pane, key) =
-            this.Sends.Add(pane, $"key:{key}")
+            this.Sends.Add(Pane.value pane, $"key:{key}")
             Ok()
 
         member this.CapturePane(_) = Ok this.CaptureContent
         member _.PaneExists(_) = true
         member _.GetPaneOption(_, _) = None
         member _.ClientAttached(_) = false
-        member this.IsPaneUserFacing(pane) = Set.contains pane this.UserFacingPanes
+        member this.IsPaneUserFacing(pane) = Set.contains (Pane.value pane) this.UserFacingPanes
         member _.ListAgentPanes() = []
 
 type private TempRepo() =
@@ -94,7 +94,7 @@ let private t0 = DateTimeOffset(2026, 7, 22, 10, 0, 0, TimeSpan.FromHours 9.0)
 
 let private ctx name pane cli mode =
     { Agent = agentId name
-      Pane = pane
+      Pane = Pane.create pane |> Result.get
       Cli = cli
       Mode = mode }
 
@@ -390,4 +390,23 @@ let ``shadow nudge decisions latch the throttle like live sends`` () : Task =
         do! w.Cycle.Run(c, t0, w.States)
         Assert.True((w.States.Get a).Throttle.IsSome)
         Assert.Equal(1, (w.States.Get a).Throttle.Value.LastCount)
+    }
+
+[<Fact>]
+let ``delivery refuses cli command injection into the shogun pane`` () : Task =
+    task {
+        // CommandTarget's type-level invariant moved here: Delivery is the
+        // single chokepoint that refuses CLI commands aimed at shogun.
+        use repo = new TempRepo()
+        let tmux = FakeTmux()
+        let logger = Logger(Path.Combine(repo.Root, "logs", "t.jsonl"), stdout = nullStdout)
+        let delivery = Delivery(tmux, logger, instantDelay)
+        let shogun = { Sendee.Id = agentId "shogun"; Pane = Pane.create "shogun:0.0" |> Result.get }
+
+        let! reset = delivery.SendContextReset(shogun, Claude)
+        let! model = delivery.SendModelSwitch(shogun, Claude, "opus")
+
+        Assert.True(reset.IsError)
+        Assert.True(model.IsError)
+        Assert.Empty(tmux.Sends)
     }

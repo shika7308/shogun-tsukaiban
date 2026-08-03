@@ -16,22 +16,34 @@ type [<Struct>] AgentId = private AgentId of string
 module AgentId =
     open System.Text.RegularExpressions
 
-    let private nameRegex = Lazy<Regex>(fun () -> Regex("^[\w-]+$", RegexOptions.Compiled ||| RegexOptions.Singleline))
+    let [<Literal>] Shogun = "shogun"
+    let [<Literal>] Karo = "karo"
+    let [<Literal>] Gunshi = "gunshi"
+    let [<Literal>] Metsuke = "metsuke"
+    let Ashigaru n = AgentId (sprintf "ashigaru%d" n)
+
+    let ashigaruRegex = lazy Regex("^ashigaru[1-9]$", RegexOptions.Compiled ||| RegexOptions.Singleline)
+    let nameRegex = lazy Regex("^[\w-]+$", RegexOptions.Compiled ||| RegexOptions.Singleline)
     let create (raw: string) : Result<AgentId, string> =
         match String.safeTrim raw with
         | "" -> Error "agent id is empty"
-        | s & String.IsMatch nameRegex.Value -> Ok(AgentId s)
+        | Shogun -> Ok (AgentId Shogun)
+        | Karo -> Ok (AgentId Karo)
+        | Gunshi -> Ok (AgentId Gunshi)
+        | Metsuke -> Ok (AgentId Metsuke)
+        | String.Match ashigaruRegex.Value m -> Ok (AgentId m.Groups[0].Value)
+        | String.Match nameRegex.Value m -> Ok (AgentId m.Groups[0].Value)
         | s -> Error $"agent id contains invalid characters: %s{s}"
 
     let value (AgentId s) = s
 
     let toRole (AgentId s) =
         match s with
-        | "shogun" -> Shogun
-        | "karo" -> Karo
-        | "gunshi" -> Gunshi
-        | "metsuke" -> Metsuke
-        | _ -> Ashigaru
+        | Shogun -> Role.Shogun
+        | Karo -> Role.Karo
+        | Gunshi -> Role.Gunshi
+        | Metsuke -> Role.Metsuke
+        | _ -> Role.Ashigaru
 
 
 type CliType =
@@ -85,11 +97,37 @@ module Sender =
     let create (raw: string) : Result<Sender, string> =
         match String.safeTrim raw with
         | "" -> Error "sender is empty"
-        | s -> Ok(Sender s)
+        | s -> Ok (Sender s)
 
     let ofAgent (a: AgentId) = Sender(AgentId.value a)
 
     let value (Sender s) = s
+
+type [<Struct>] Pane = private Pane of string
+
+/// A tmux pane locator (`session:window.pane`, e.g. `multiagent:0.3`) — NOT
+/// an agent name. Lenient (non-empty only): tmux is the authority on what a
+/// valid pane is, and the value comes from tmux itself via ListAgentPanes.
+module Pane =
+    let create (raw: string) : Result<Pane, string> =
+        match String.safeTrim raw with
+        | "" -> Error "pane is empty"
+        | s -> Ok(Pane s)
+
+    let value (Pane s) = s
+
+/// An agent as a delivery destination: its identity plus the pane it lives in.
+type [<Struct>] Sendee = { Id: AgentId; Pane: Pane }
+
+module Sendee =
+    open FsToolkit.ErrorHandling
+
+    let create (agentId: string, pane: string) : Result<Sendee, string> =
+        result {
+            let! id = AgentId.create agentId
+            let! pane = Pane.create pane
+            return { Id = id; Pane = pane }
+        }
 
 type [<Struct>] MessageContent = private MessageContent of string
 
@@ -182,20 +220,3 @@ type Message =
       Type: MessageType
       Read: MessageRead
       Timestamp: Timestamp }
-
-/// A pane that may receive a plain nudge string. Any agent qualifies, shogun included.
-type NudgeTarget = { Agent: AgentId; Pane: string }
-
-/// A pane that may receive CLI commands (/clear, /model, Escape sequences).
-/// Not constructible for the shogun pane — type-level enforcement of the
-/// "never inject CLI commands into the shogun pane" safety invariant.
-type CommandTarget = private { agent: AgentId; pane: string }
-
-module CommandTarget =
-    let ofNudgeTarget (t: NudgeTarget) : CommandTarget option =
-        match AgentId.toRole t.Agent with
-        | Shogun -> None
-        | _ -> Some { agent = t.Agent; pane = t.Pane }
-
-    let agent (t: CommandTarget) = t.agent
-    let pane (t: CommandTarget) = t.pane

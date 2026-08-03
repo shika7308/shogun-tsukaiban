@@ -97,7 +97,7 @@ type Daemon(cfg: TsukaibanConfig, paths: RepoPaths, agents: AgentContext list, t
                 | Live -> "live"
 
             for a in agents do
-                logger.Info("daemon", "agent", $"%s{AgentId.value a.Agent} pane=%s{a.Pane} cli=%s{CliType.name a.Cli} mode=%s{mode a}")
+                logger.Info("daemon", "agent", $"%s{AgentId.value a.Agent} pane=%s{a.Pane |> Pane.value} cli=%s{CliType.name a.Cli} mode=%s{mode a}")
 
             startWatcher paths.InboxDir false
             startWatcher paths.SpoolDir true

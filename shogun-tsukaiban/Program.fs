@@ -3,6 +3,7 @@ module ShogunTsukaiban.Program
 open System
 open System.IO
 open System.Threading
+open FsToolkit.ErrorHandling
 open Tsukaiban.Core
 
 /// Walk up from a starting directory to the multi-agent-shogun checkout
@@ -17,7 +18,7 @@ let private findRepoRoot (start: string) : string option =
 
 type private Options =
     { Root: string option
-      LiveAgents: Set<string>
+      LiveAgents: Set<AgentId>
       AllLive: bool }
 
 let private parseArgs (argv: string array) =
@@ -27,9 +28,14 @@ let private parseArgs (argv: string array) =
         | "--root" :: path :: rest -> go { opts with Root = Some path } rest
         | "--live-agents" :: names :: rest ->
             let set =
-                (names: string).Split(',') |> Array.map (fun s -> s.Trim()) |> Set.ofArray
+                (names: string).Split(',')
+                |> Seq.traverseResultM (_.Trim() >> AgentId.create)
+                |> Result.map Set.ofSeq
 
-            go { opts with LiveAgents = set } rest
+            match set with
+            | Error e -> Error e
+            | Ok set ->
+                go { opts with LiveAgents = set } rest
         | "--all-live" :: rest -> go { opts with AllLive = true } rest
         | unknown :: _ -> Error $"unknown argument: %s{unknown}"
 
@@ -75,25 +81,19 @@ let main argv =
 
     let agents =
         tmux.ListAgentPanes()
-        |> List.choose (fun (pane, agentName, cli) ->
-            match AgentId.create agentName with
-            | Error e ->
-                logger.Warn("daemon", "registry", $"pane %s{pane}: %s{e}")
-                None
-            | Ok agent ->
-                let mode =
-                    if opts.AllLive || Set.contains agentName opts.LiveAgents then
-                        Live
-                    else
-                        Shadow
+        |> List.map (fun (pane, agent, cli) ->
+            let mode =
+                if opts.AllLive || Set.contains agent opts.LiveAgents then
+                    Live
+                else
+                    Shadow
 
-                Some
-                    { Agent = agent
-                      Pane = pane
-                      // Missing @agent_cli falls back codex-safe, as the legacy
-                      // supervisor did.
-                      Cli = cli |> Option.map CliType.parse |> Option.defaultValue Codex
-                      Mode = mode })
+            { Agent = agent
+              Pane = pane
+              // Missing @agent_cli falls back codex-safe, as the legacy
+              // supervisor did.
+              Cli = cli |> Option.defaultValue CliType.Claude
+              Mode = mode })
 
     if List.isEmpty agents then
         logger.Error("daemon", "startup", "no agent panes found (@agent_id unset everywhere?) — nothing to do")

@@ -17,3 +17,11 @@ module String =
 
     let inline (|IsMatch|_|) (pattern: Regex) (input: string) =
         pattern.IsMatch(input)
+
+[<RequireQualifiedAccess>]
+module Result =
+    let inline tryProtect (f: 'a -> 'b) (v: 'a) : Result<'b, exn> =
+        try
+            Ok (f v)
+        with ex ->
+            Error ex

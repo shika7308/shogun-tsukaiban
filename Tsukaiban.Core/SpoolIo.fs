@@ -7,6 +7,7 @@ open System.IO
 /// then delete consumed spool files. The daemon is the sole writer of the inbox,
 /// so no locking is involved anywhere.
 module SpoolIo =
+    open FsToolkit.ErrorHandling
 
     type MergeOutcome =
         { AcceptedIds: MessageId list
@@ -45,70 +46,61 @@ module SpoolIo =
     /// error and leaves spool files in place (the inbox is the authority — never
     /// overwrite what we could not read). Malformed *spool* files are quarantined.
     let mergeSpool (spoolDir: string) (inboxPath: string) : Result<MergeOutcome, string> =
-        match ensureInbox inboxPath with
-        | Error e -> Error e
-        | Ok() ->
+        result {
+            do! ensureInbox inboxPath
 
-        let inboxYaml =
-            try
-                Ok(File.ReadAllText inboxPath)
-            with ex ->
-                Error $"inbox read failed: %s{ex.Message}"
+            let! inboxYaml =
+                try
+                    Ok(File.ReadAllText inboxPath)
+                with ex ->
+                    Error $"inbox read failed: %s{ex.Message}"
 
-        match inboxYaml |> Result.bind InboxYaml.parse with
-        | Error e -> Error e
-        | Ok inbox ->
+            let! inbox = InboxYaml.parse inboxYaml
 
-        let files = spoolFiles spoolDir
+            let files = spoolFiles spoolDir
 
-        let parsed, malformed =
-            files
-            |> List.fold
-                (fun (parsed, malformed) file ->
-                    let content =
-                        try
-                            Ok(File.ReadAllText file)
-                        with ex ->
-                            Error ex.Message
+            let parsed, malformed =
+                files
+                |> List.fold
+                    (fun (parsed, malformed) file ->
+                        let content =
+                            try
+                                Ok(File.ReadAllText file)
+                            with ex ->
+                                Error ex.Message
 
-                    match content |> Result.bind InboxYaml.parseSpoolMessage with
-                    | Ok m -> ((file, m) :: parsed, malformed)
-                    | Error _ -> (parsed, file :: malformed))
-                ([], [])
-            |> fun (p, m) -> (List.rev p, List.rev m)
+                        match content |> Result.bind (InboxYaml.parseSpoolMessage) with
+                        | Ok m -> ((file, m) :: parsed, malformed)
+                        | Error _ -> (parsed, file :: malformed))
+                    ([], [])
+                |> fun (p, m) -> (List.rev p, List.rev m)
 
-        malformed |> List.iter (quarantine spoolDir)
+            malformed |> List.iter (quarantine spoolDir)
 
-        let result = SpoolMerge.merge inbox (parsed |> List.map snd)
+            let result = SpoolMerge.merge inbox (parsed |> List.map snd)
 
-        let finalMessages =
-            SpoolMerge.applyOverflowProtection SpoolMerge.defaultMaxTotal SpoolMerge.defaultKeepRead result.Merged
+            let finalMessages =
+                SpoolMerge.applyOverflowProtection SpoolMerge.defaultMaxTotal SpoolMerge.defaultKeepRead result.Merged
 
-        // Write only when something was accepted: during shadow/migration the
-        // legacy writer still owns the file, and an overflow-trim-only write
-        // here would fight it. Overflow applies whenever we do write.
-        let writeNeeded = not (List.isEmpty result.Accepted)
+            // Write only when something was accepted: during shadow/migration the
+            // legacy writer still owns the file, and an overflow-trim-only write
+            // here would fight it. Overflow applies whenever we do write.
+            let writeNeeded = not (List.isEmpty result.Accepted)
 
-        let writeResult =
             if writeNeeded then
-                AtomicFile.writeAllText inboxPath (InboxYaml.serialize finalMessages)
-            else
-                Ok()
+                do! AtomicFile.writeAllText inboxPath (InboxYaml.serialize finalMessages)
 
-        match writeResult with
-        | Error e -> Error e
-        | Ok() ->
             // Spool files are deleted only after the inbox write succeeded —
             // a crash in between just replays them idempotently next pass.
-            parsed
-            |> List.iter (fun (file, _) ->
+            for file in files do
                 try
                     File.Delete file
                 with _ ->
-                    ())
+                    ()
 
-            Ok
+            return
                 { AcceptedIds = result.Accepted |> List.map (fun m -> m.Id)
                   DuplicateIds = result.Duplicates |> List.map (fun m -> m.Id)
                   MalformedFiles = malformed
                   TotalMessages = List.length finalMessages }
+        }

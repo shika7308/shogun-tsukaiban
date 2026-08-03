@@ -58,15 +58,12 @@ module DomainTests =
         Assert.Equal(expected, CliType.parse raw |> CliType.name)
 
     [<Fact>]
-    let ``command target cannot be built for shogun pane`` () =
-        let t = { Agent = agentId "shogun"; Pane = "shogun:main" }
-        Assert.True((CommandTarget.ofNudgeTarget t).IsNone)
-
-    [<Fact>]
-    let ``command target is available for every non-shogun agent`` () =
-        for name in [ "karo"; "gunshi"; "metsuke"; "ashigaru1" ] do
-            let t = { Agent = agentId name; Pane = "multiagent:agents.0" }
-            Assert.True((CommandTarget.ofNudgeTarget t).IsSome)
+    let ``real tmux pane locators are valid panes`` () =
+        // Regression: Pane must accept what ListAgentPanes actually produces.
+        for p in [ "multiagent:0.3"; "shogun:0.0"; "multiagent:agents.1" ] do
+            match Pane.create p with
+            | Ok pane -> Assert.Equal(p, Pane.value pane)
+            | Error e -> failwith $"pane %s{p} rejected: %s{e}"
 
 // ---------------------------------------------------------------------------
 // Classification
