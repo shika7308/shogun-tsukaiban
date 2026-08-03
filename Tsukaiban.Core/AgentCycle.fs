@@ -38,7 +38,7 @@ type AgentMode =
     | Live
 
 /// Persisted-state access serialized behind one gate; the daemon is single-
-/// process so this is the only writer of the state file.
+/// process, so this is the only writer of the state file.
 type StateManager(path: string, logger: Logger) =
     let gate = obj ()
 
@@ -75,7 +75,7 @@ module AgentContext =
         { Sendee.Id = ctx.Agent
           Pane = ctx.Pane }
 
-/// One observe→decide→act pass for one agent. Called on inbox/spool change
+/// One observation→decide→act pass for one agent. Called on inbox/spool change
 /// events and on the safety-net tick.
 type AgentCycle(cfg: TsukaibanConfig, paths: RepoPaths, tmux: ITmux, logger: Logger, delivery: Delivery, ?delay: int -> Task) =
 
@@ -92,7 +92,7 @@ type AgentCycle(cfg: TsukaibanConfig, paths: RepoPaths, tmux: ITmux, logger: Log
     let idleFlagPresent (ctx: AgentContext) =
         IdleFlags.isIdle cfg.IdleFlagDir ctx.Agent
 
-    /// claude contract: idle flag present = idle. Plus forced-busy for 30s
+    /// claude contract: an idle flag present = idle. Plus, forced-busy for the 30s
     /// after a context reset (the pane is mid-/clear). Non-claude CLIs used
     /// pane analysis in bash; v1 treats them via the flag as well — recorded
     /// as a deviation until pane analysis is ported.
@@ -141,24 +141,27 @@ type AgentCycle(cfg: TsukaibanConfig, paths: RepoPaths, tmux: ITmux, logger: Log
     /// task_assigned so the reborn session resumes its task. Guards: only one
     /// pending hint at a time; skip when karo cancelled the task on purpose.
     member private _.EnqueueAutoRecovery(ctx: AgentContext, now: DateTimeOffset) : Task<unit> =
-        taskResult {
+        task {
             // Settle before judging task status (legacy waited ~8s so a
             // clear_command-driven cancellation could land first).
             do! delay 8000
 
             let meta = TaskMeta.read (RepoPaths.taskPath paths ctx.Agent)
 
-            do!
-                match meta.Status with
-                | Some("cancelled" | "idle") ->
-                    Error <| LogEvent.Info(name ctx, "auto-recovery-skip", $"task status=%A{meta.Status}")
-                | _ -> Ok ()
+            match meta.Status with
+            | Some("cancelled" | "idle") ->
+                logger.Info(name ctx, "auto-recovery-skip", $"task status=%A{meta.Status}")
+            | _ ->
 
             let inboxPath = RepoPaths.inboxPath paths ctx.Agent
 
-            let! messages =
-                InboxYaml.parse (File.ReadAllText inboxPath)
-                |> Result.mapError (fun e -> LogEvent.Error(name ctx, "auto-recovery-read", e))
+            let inboxText =
+                File.ReadAllText inboxPath
+                |> InboxYaml.parse
+            match inboxText with
+            | Error e ->
+                logger.Error(name ctx, "auto-recovery-read", e)
+            | Ok messages ->
 
             let pendingHint =
                 messages
@@ -169,7 +172,8 @@ type AgentCycle(cfg: TsukaibanConfig, paths: RepoPaths, tmux: ITmux, logger: Log
                     && m.Content |> MessageContent.value |> _.Contains("[auto-recovery]"))
 
             if pendingHint then
-                return! Error <| LogEvent.Info(name ctx, "auto-recovery-skip", "hint already pending")
+                logger.Info(name ctx, "auto-recovery-skip", "hint already pending")
+            else
 
             let agentName = name ctx
 
@@ -190,8 +194,8 @@ type AgentCycle(cfg: TsukaibanConfig, paths: RepoPaths, tmux: ITmux, logger: Log
 
             match AtomicFile.writeAllText inboxPath (InboxYaml.serialize (messages @ [ hint ])) with
             | Ok() -> logger.Info(name ctx, "auto-recovery", hint.Id |> MessageId.value)
-            | Error e -> return! Error <| LogEvent.Error(name ctx, "auto-recovery-write", e)
-        } |> Task.map (Result.defaultWith (Logger.log logger))
+            | Error e -> logger.Error(name ctx, "auto-recovery-write", e)
+        }
 
     /// Startup prompt + auto-recovery hint after every real context reset.
     member private this.PostResetFollowUp(ctx: AgentContext, target: Sendee, now: DateTimeOffset) : Task<unit> =
@@ -206,49 +210,49 @@ type AgentCycle(cfg: TsukaibanConfig, paths: RepoPaths, tmux: ITmux, logger: Log
         }
 
     member private this.ExecuteSpecial(ctx: AgentContext, m: Message, cmd: SpecialCommand, now: DateTimeOffset) : Task<unit> =
-        taskResult {
+        task {
             let target = AgentContext.toSendee ctx
 
             match ctx.Mode, target with
             | Shadow, _ ->
-                return! Error <| LogEvent.Shadow(name ctx, "special", $"would execute %A{cmd} for %s{m.Id |> MessageId.value}")
+                logger.Shadow(name ctx, "special", $"would execute %A{cmd} for %s{m.Id |> MessageId.value}")
             | Live, { Id = AgentId AgentId.Shogun; Pane = _ } ->
-                // Unrepresentable by type for sends; specials addressed to the
+                // Unrepresentable by type for sending; specials addressed to the
                 // shogun pane are consumed without execution, as legacy did.
-                return! Error <| LogEvent.Warn(name ctx, "special-skip", $"%A{cmd} addressed to shogun pane — not executed")
+                logger.Warn(name ctx, "special-skip", $"%A{cmd} addressed to shogun pane — not executed")
             | Live, _ ->
                 match cmd with
                 | SpecialCommand.ClearCommand ->
-                    do!
-                        delivery.SendContextReset(target, ctx.Cli)
-                        |> TaskResult.mapError (fun e -> LogEvent.Warn(name ctx, "clear-failed", e))
-
-                    do! this.PostResetFollowUp(ctx, target, now)
+                    match! delivery.SendContextReset(target, ctx.Cli) with
+                    | Error e -> logger.Warn(name ctx, "clear-failed", e)
+                    | Ok _ ->
+                        do! this.PostResetFollowUp(ctx, target, now)
                 | SpecialCommand.ModelSwitch ->
-                    do!
-                        delivery.SendModelSwitch(target, ctx.Cli, m.Content |> MessageContent.value)
-                        |> TaskResult.mapError (fun e -> LogEvent.Warn(name ctx, "model-switch-failed", e))
+                    match! delivery.SendModelSwitch(target, ctx.Cli, m.Content |> MessageContent.value) with
+                    | Error e -> logger.Warn(name ctx, "model-switch-failed", e)
+                    | Ok _ -> ()
                 | SpecialCommand.CliRestart ->
                     // switch_cli.sh delegation is out of the v1 daemon's hands;
                     // surfaced in the log for the operator.
-                    return! Error <| LogEvent.Warn(name ctx, "cli-restart", $"%s{m.Id |> MessageId.value}: cli_restart not yet automated — operator action needed")
-        } |> Task.map (Result.defaultWith (Logger.log logger))
+                    logger.Warn(name ctx, "cli-restart", $"%s{m.Id |> MessageId.value}: cli_restart not yet automated — operator action needed")
+        }
 
     member this.Run(ctx: AgentContext, now: DateTimeOffset, states: StateManager) : Task<unit> =
-        taskResult {
+        task {
             let inboxPath = RepoPaths.inboxPath paths ctx.Agent
             let spoolDir = RepoPaths.spoolDir paths ctx.Agent
             let sendee = ctx |> AgentContext.toSendee
 
             // 1. Collect the spool. The daemon is the sole writer of the inbox.
-            let! outcome =
-                SpoolIo.mergeSpool spoolDir inboxPath
-                |> Result.mapError (fun e ->
-                    // Inbox unreadable — never guess; wait for the next cycle.
-                    LogEvent.Error(name ctx, "spool-merge", e))
+            match SpoolIo.mergeSpool spoolDir inboxPath with
+            | Error e ->
+                // Inbox unreadable — never guess; wait for the next cycle.
+                logger.Error(name ctx, "spool-merge", e)
+            | Ok outcome ->
 
             if not (List.isEmpty outcome.AcceptedIds) then
                 logger.Info(name ctx, "spool-merged", String.Join(",", outcome.AcceptedIds))
+            else
 
             outcome.MalformedFiles
             |> List.iter (fun f -> logger.Warn(name ctx, "spool-malformed", f))
@@ -256,9 +260,10 @@ type AgentCycle(cfg: TsukaibanConfig, paths: RepoPaths, tmux: ITmux, logger: Log
             // 2. Read and classify.
             let! inboxText = File.ReadAllTextAsync inboxPath
 
-            let! messages =
-                InboxYaml.parse inboxText
-                |> Result.mapError (fun e -> LogEvent.Error(name ctx, "inbox-parse", e))
+            // let! messages =
+            match InboxYaml.parse inboxText with
+            | Error e -> logger.Error(name ctx, "inbox-parse", e)
+            | Ok messages ->
 
             let role = AgentId.toRole ctx.Agent
             let info = Classification.classify role messages
@@ -283,7 +288,7 @@ type AgentCycle(cfg: TsukaibanConfig, paths: RepoPaths, tmux: ITmux, logger: Log
                 else
                     raw
 
-            // 3. Specials: mark read first (the legacy read-time consume — and
+            // 3. Specials: mark read first (the legacy read-time consumption — and
             // execution's follow-ups append to the inbox, so consuming later
             // would clobber them), then execute.
             if not (List.isEmpty info.Specials) then
@@ -328,8 +333,7 @@ type AgentCycle(cfg: TsukaibanConfig, paths: RepoPaths, tmux: ITmux, logger: Log
                     )
                 else
                     states.Set(ctx.Agent, state)
-
-                return! Error <| LogEvent.None
+            else
 
             // 6. Work trigger: one automatic context reset per trigger episode
             // (ashigaru + metsuke only; command-layer roles are protected).
@@ -359,21 +363,18 @@ type AgentCycle(cfg: TsukaibanConfig, paths: RepoPaths, tmux: ITmux, logger: Log
 
                 match ctx.Mode with
                 | Shadow ->
-                    return! Error <| LogEvent.Shadow(name ctx, "auto-reset", "would send context reset for work trigger")
+                    logger.Shadow(name ctx, "auto-reset", "would send context reset for work trigger")
                 | Live ->
-                    do!
-                        delivery.SendContextReset(target, ctx.Cli)
-                        |> TaskResult.mapError (fun e -> LogEvent.Warn(name ctx, "auto-reset-failed", e))
-
+                    match! delivery.SendContextReset(target, ctx.Cli) with
+                    | Error e -> logger.Warn(name ctx, "auto-reset-failed", e)
+                    | Ok _ ->
                     do! this.PostResetFollowUp(ctx, target, now)
-
-                return! Error <| LogEvent.None
-
+            else
 
             // 7. Escalation ladder + nudge gates.
             let action, escalation =
                 if cfg.DisableEscalation || cfg.AswPhase <= 1 then
-                    // Ladder off: plain nudges continue, timer still tracked so
+                    // Ladder off: plain nudges continue, timer still tracked, so
                     // re-enabling picks up where reality is.
                     let esc =
                         if busy then
@@ -431,10 +432,9 @@ type AgentCycle(cfg: TsukaibanConfig, paths: RepoPaths, tmux: ITmux, logger: Log
                 match ctx.Mode with
                 | Shadow -> logger.Shadow(name ctx, "escalate-reset", "would send phase3 context reset")
                 | Live ->
-                    do!
-                        delivery.SendContextReset(target, ctx.Cli)
-                        |> TaskResult.mapError (fun e -> LogEvent.Warn(name ctx, "escalate-reset-failed", e))
-
+                    match! delivery.SendContextReset(target, ctx.Cli) with
+                    | Error e -> logger.Warn(name ctx, "escalate-reset-failed", e)
+                    | Ok _ ->
                     do! this.PostResetFollowUp(ctx, target, now)
 
             | EscalationAction.NormalNudge
@@ -461,7 +461,7 @@ type AgentCycle(cfg: TsukaibanConfig, paths: RepoPaths, tmux: ITmux, logger: Log
                         | Shadow ->
                             logger.Shadow(name ctx, "nudge", $"would send '%s{text}' (%A{action})")
                             // Latch the throttle as if sent — otherwise shadow
-                            // re-decides every cycle and over-reports vs bash.
+                            // re-decides every cycle and over-reports vs. bash.
                             states.Set(
                                 ctx.Agent,
                                 { state with
@@ -483,4 +483,4 @@ type AgentCycle(cfg: TsukaibanConfig, paths: RepoPaths, tmux: ITmux, logger: Log
                                         )
                                     | Error _ -> states.Set(ctx.Agent, state)
                                 )
-        } |> Task.map (Result.defaultWith (Logger.log logger))
+        }
