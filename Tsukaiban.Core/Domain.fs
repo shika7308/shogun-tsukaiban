@@ -103,18 +103,50 @@ module Sender =
 
     let value (Sender s) = s
 
-type [<Struct>] Pane = private Pane of string
+type [<Struct>] SessionName = SessionName of string
+type [<Struct>] WindowIndex = WindowIndex of int
+type [<Struct>] PaneIndex = PaneIndex of int
+type Pane =
+    { SessionName: SessionName
+      WindowIndex: WindowIndex
+      PaneIndex: PaneIndex }
+
+module SessionName =
+    let create (raw: string) = SessionName raw
+    let value (SessionName s) = s
+module WindowIndex =
+    let create (raw: int) = WindowIndex raw
+    let value (WindowIndex i) = i
+module PaneIndex =
+    let create (raw: int) = PaneIndex raw
+    let value (PaneIndex i) = i
 
 /// A tmux pane locator (`session:window.pane`, e.g. `multiagent:0.3`) — NOT
 /// an agent name. Lenient (non-empty only): tmux is the authority on what a
 /// valid pane is, and the value comes from tmux itself via ListAgentPanes.
 module Pane =
+    open System.Text.RegularExpressions
+
+    let private paneRegex = lazy Regex("^([\w-]+):(\d+)\.(\d+)$", RegexOptions.Compiled ||| RegexOptions.Singleline)
     let create (raw: string) : Result<Pane, string> =
+        // multiagent:0.0
         match String.safeTrim raw with
         | "" -> Error "pane is empty"
-        | s -> Ok(Pane s)
+        | s ->
+        let m = paneRegex.Value.Match(s)
+        match m.Success with
+        | false -> Error $"pane is invalid: %s{s}"
+        | true ->
+        let sessionName = SessionName m.Groups[1].Value
+        let windowIndex = WindowIndex (int m.Groups[2].Value)
+        let paneIndex = PaneIndex (int m.Groups[3].Value)
+        Ok { SessionName = sessionName; WindowIndex = windowIndex; PaneIndex = paneIndex }
 
-    let value (Pane s) = s
+    let value (pane: Pane) =
+        let sessionName = SessionName.value pane.SessionName
+        let windowIndex = WindowIndex.value pane.WindowIndex
+        let PaneIndex = PaneIndex.value pane.PaneIndex
+        $"%s{sessionName}:%d{windowIndex}.%d{PaneIndex}"
 
 /// An agent as a delivery destination: its identity plus the pane it lives in.
 type [<Struct>] Sendee = { Id: AgentId; Pane: Pane }

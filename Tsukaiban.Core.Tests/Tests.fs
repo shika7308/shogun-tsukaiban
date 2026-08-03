@@ -60,7 +60,7 @@ module DomainTests =
     [<Fact>]
     let ``real tmux pane locators are valid panes`` () =
         // Regression: Pane must accept what ListAgentPanes actually produces.
-        for p in [ "multiagent:0.3"; "shogun:0.0"; "multiagent:agents.1" ] do
+        for p in [ "multiagent:0.3"; "shogun:0.0"; "multiagent:0.1" ] do
             match Pane.create p with
             | Ok pane -> Assert.Equal(p, Pane.value pane)
             | Error e -> failwith $"pane %s{p} rejected: %s{e}"

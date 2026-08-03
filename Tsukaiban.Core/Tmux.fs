@@ -64,21 +64,21 @@ type RealTmux(?timeoutMs: int) =
         }
 
     interface ITmux with
-        member this.SendLiteral(Pane pane, text) =
-            this.Run [ "send-keys"; "-t"; pane; "-l"; text ] |> Result.map ignore
+        member this.SendLiteral(pane, text) =
+            this.Run [ "send-keys"; "-t"; Pane.value pane; "-l"; text ] |> Result.map ignore
 
-        member this.SendKey(Pane pane, key) =
-            this.Run [ "send-keys"; "-t"; pane; key ] |> Result.map ignore
+        member this.SendKey(pane, key) =
+            this.Run [ "send-keys"; "-t"; Pane.value pane; key ] |> Result.map ignore
 
-        member this.CapturePane(Pane pane) = this.Run [ "capture-pane"; "-t"; pane; "-p" ]
+        member this.CapturePane(pane) = this.Run [ "capture-pane"; "-t"; Pane.value pane; "-p" ]
 
-        member this.PaneExists(Pane pane) =
-            match this.Run [ "display-message"; "-t"; pane; "-p"; "#{pane_id}" ] with
+        member this.PaneExists(pane) =
+            match this.Run [ "display-message"; "-t"; Pane.value pane; "-p"; "#{pane_id}" ] with
             | Ok _ -> true
             | Error _ -> false
 
-        member this.GetPaneOption(Pane pane, name) =
-            match this.Run [ "show-options"; "-p"; "-t"; pane; "-v"; name ] with
+        member this.GetPaneOption(pane, name) =
+            match this.Run [ "show-options"; "-p"; "-t"; Pane.value pane; "-v"; name ] with
             | Ok v when not (String.IsNullOrWhiteSpace v) -> Some(v.Trim())
             | _ -> None
 
@@ -87,9 +87,9 @@ type RealTmux(?timeoutMs: int) =
             | Ok out -> not (String.IsNullOrWhiteSpace out)
             | Error _ -> false
 
-        member this.IsPaneUserFacing(Pane pane) =
+        member this.IsPaneUserFacing(pane) =
             match
-                this.Run [ "display-message"; "-t"; pane; "-p"; "#{pane_active},#{window_active},#{session_name}" ]
+                this.Run [ "display-message"; "-t"; Pane.value pane; "-p"; "#{pane_active},#{window_active},#{session_name}" ]
             with
             | Ok out ->
                 match out.Trim().Split(',') with
