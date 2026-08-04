@@ -9,6 +9,7 @@
     <Compile Include="Tests.fs" />
     <Compile Include="IoTests.fs" />
     <Compile Include="ScenarioTests.fs" />
+    <Compile Include="RealTmuxTests.fs" />
   </ItemGroup>
 
   <ItemGroup>

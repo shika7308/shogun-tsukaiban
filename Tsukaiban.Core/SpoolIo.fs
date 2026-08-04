@@ -90,9 +90,11 @@ module SpoolIo =
             if writeNeeded then
                 do! AtomicFile.writeAllText inboxPath (InboxYaml.serialize finalMessages)
 
-            // Spool files are deleted only after the inbox write succeeded —
-            // a crash in between just replays them idempotently next pass.
-            for file in files do
+            // Only the files we actually parsed. Malformed ones belong to
+            // quarantine, which swallows its own failures on the promise that
+            // the file is retried next pass — deleting it here would break that
+            // promise and destroy the evidence.
+            for file, _ in parsed do
                 try
                     File.Delete file
                 with _ ->

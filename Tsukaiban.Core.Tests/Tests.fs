@@ -360,8 +360,8 @@ module InboxYamlTests =
     let ``parses the legacy pyyaml format`` () =
         match InboxYaml.parse legacySample with
         | Ok [ m ] ->
-            Assert.Equal(messageId "msg_20260720_101422_7aa75363", m.Id)
-            Assert.Equal(sender "karo", m.From)
+            Assert.Equal("msg_20260720_101422_7aa75363", MessageId.value m.Id)
+            Assert.Equal("karo", Sender.value m.From)
             Assert.True(m.Read.IsUnread)
             Assert.Equal("2026-07-20T10:14:22", Timestamp.value m.Timestamp)
             Assert.Equal(MessageType.TaskAssigned, m.Type)
@@ -402,7 +402,7 @@ module InboxYamlTests =
 
         match InboxYaml.parse yaml with
         | Ok [ m ] ->
-            Assert.Equal(messageId "m1", m.Id)
+            Assert.Equal("m1", MessageId.value m.Id)
             Assert.Contains("id: m1", InboxYaml.serialize [ m ])
         | Ok other -> failwith $"expected 1 message, got %d{List.length other}"
         | Error e -> failwith e

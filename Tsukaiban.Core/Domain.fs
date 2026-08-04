@@ -2,6 +2,7 @@ namespace Tsukaiban.Core
 
 open System
 open Tsukaiban.Core.Utils
+open FSharp.UMX
 
 /// Roles derive from agent id naming shared with the parent repo's agent_registry.
 type Role =
@@ -20,8 +21,6 @@ module AgentId =
     let [<Literal>] Karo = "karo"
     let [<Literal>] Gunshi = "gunshi"
     let [<Literal>] Metsuke = "metsuke"
-    let Ashigaru n = AgentId (sprintf "ashigaru%d" n)
-
     let ashigaruRegex = lazy Regex("^ashigaru[1-9]$", RegexOptions.Compiled ||| RegexOptions.Singleline)
     let nameRegex = lazy Regex("^[\w-]+$", RegexOptions.Compiled ||| RegexOptions.Singleline)
     let create (raw: string) : Result<AgentId, string> =
@@ -34,6 +33,10 @@ module AgentId =
         | String.Match ashigaruRegex.Value m -> Ok (AgentId m.Groups[0].Value)
         | String.Match nameRegex.Value m -> Ok (AgentId m.Groups[0].Value)
         | s -> Error $"agent id contains invalid characters: %s{s}"
+
+    /// Validated like any other id — `create` owns the invariant the private
+    /// case exists to protect (so `ashigaru -1` is an Error, not "ashigaru-1").
+    let ashigaru (n: int) : Result<AgentId, string> = create (sprintf "ashigaru%d" n)
 
     let value (AgentId s) = s
 
@@ -72,7 +75,8 @@ module CliType =
         | Kimi -> "kimi"
         | OpenCode -> "opencode"
 
-type [<Struct>] MessageId = private MessageId of string
+[<Measure>] type messageId
+type MessageId = string<messageId>
 
 /// Deliberately lenient (non-empty only): the inbox YAML is an external
 /// contract hand-edited by humans and agents, and one unusual id must not
@@ -82,9 +86,9 @@ module MessageId =
     let create (raw: string) : Result<MessageId, string> =
         match String.safeTrim raw with
         | "" -> Error "message id is empty"
-        | s -> Ok(MessageId s)
+        | s -> Ok(% s)
 
-    let value (MessageId s) = s
+    let inline value (s: MessageId) : string = %s
 
 type [<Struct>] Sender = private Sender of string
 
@@ -103,31 +107,38 @@ module Sender =
 
     let value (Sender s) = s
 
-type [<Struct>] SessionName = SessionName of string
-type [<Struct>] WindowIndex = WindowIndex of int
-type [<Struct>] PaneIndex = PaneIndex of int
+[<Measure>] type sessionName
+[<Measure>] type windowIndex
+[<Measure>] type paneIndex
+type SessionName = string<sessionName>
+type WindowIndex = int<windowIndex>
+type PaneIndex = int<paneIndex>
 type Pane =
     { SessionName: SessionName
       WindowIndex: WindowIndex
       PaneIndex: PaneIndex }
 
 module SessionName =
-    let create (raw: string) = SessionName raw
-    let value (SessionName s) = s
+    let inline create (raw: string) : SessionName = %raw
+    let inline value (s: SessionName) : string = %s
 module WindowIndex =
-    let create (raw: int) = WindowIndex raw
-    let value (WindowIndex i) = i
+    let inline create (raw: int) : WindowIndex = %raw
+    let inline value (i: WindowIndex) : int = %i
 module PaneIndex =
-    let create (raw: int) = PaneIndex raw
-    let value (PaneIndex i) = i
+    let inline create (raw: int) : PaneIndex = %raw
+    let inline value (i: PaneIndex) : int = %i
 
 /// A tmux pane locator (`session:window.pane`, e.g. `multiagent:0.3`) — NOT
-/// an agent name. Lenient (non-empty only): tmux is the authority on what a
-/// valid pane is, and the value comes from tmux itself via ListAgentPanes.
+/// an agent name. The session part is lenient (anything but the `:` separator,
+/// since tmux session names are freer than they look); window and pane must be
+/// the numeric indices the struct is made of, so name-based window addressing
+/// (`multiagent:agents.0`) is rejected here — callers log the rejection rather
+/// than dropping the pane silently.
 module Pane =
     open System.Text.RegularExpressions
 
-    let private paneRegex = lazy Regex("^([\w-]+):(\d+)\.(\d+)$", RegexOptions.Compiled ||| RegexOptions.Singleline)
+    let private paneRegex = lazy Regex(@"^([^:]+):(\d+)\.(\d+)$", RegexOptions.Compiled ||| RegexOptions.Singleline)
+
     let create (raw: string) : Result<Pane, string> =
         // multiagent:0.0
         match String.safeTrim raw with
@@ -137,16 +148,22 @@ module Pane =
         match m.Success with
         | false -> Error $"pane is invalid: %s{s}"
         | true ->
-        let sessionName = SessionName m.Groups[1].Value
-        let windowIndex = WindowIndex (int m.Groups[2].Value)
-        let paneIndex = PaneIndex (int m.Groups[3].Value)
-        Ok { SessionName = sessionName; WindowIndex = windowIndex; PaneIndex = paneIndex }
+        // \d+ is unbounded, so an absurd index must be an Error, never an
+        // OverflowException out of a Result-returning function.
+        match Int32.TryParse m.Groups[2].Value, Int32.TryParse m.Groups[3].Value with
+        | (false, _), _
+        | _, (false, _) -> Error $"pane index out of range: %s{s}"
+        | (true, window), (true, pane) ->
+            Ok
+                { SessionName = SessionName.create m.Groups[1].Value
+                  WindowIndex = WindowIndex.create window
+                  PaneIndex = PaneIndex.create pane }
 
     let value (pane: Pane) =
         let sessionName = SessionName.value pane.SessionName
         let windowIndex = WindowIndex.value pane.WindowIndex
-        let PaneIndex = PaneIndex.value pane.PaneIndex
-        $"%s{sessionName}:%d{windowIndex}.%d{PaneIndex}"
+        let paneIndex = PaneIndex.value pane.PaneIndex
+        $"%s{sessionName}:%d{windowIndex}.%d{paneIndex}"
 
 /// An agent as a delivery destination: its identity plus the pane it lives in.
 type [<Struct>] Sendee = { Id: AgentId; Pane: Pane }

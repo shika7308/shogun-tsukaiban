@@ -252,7 +252,6 @@ type AgentCycle(cfg: TsukaibanConfig, paths: RepoPaths, tmux: ITmux, logger: Log
 
             if not (List.isEmpty outcome.AcceptedIds) then
                 logger.Info(name ctx, "spool-merged", String.Join(",", outcome.AcceptedIds))
-            else
 
             outcome.MalformedFiles
             |> List.iter (fun f -> logger.Warn(name ctx, "spool-malformed", f))
@@ -260,7 +259,6 @@ type AgentCycle(cfg: TsukaibanConfig, paths: RepoPaths, tmux: ITmux, logger: Log
             // 2. Read and classify.
             let! inboxText = File.ReadAllTextAsync inboxPath
 
-            // let! messages =
             match InboxYaml.parse inboxText with
             | Error e -> logger.Error(name ctx, "inbox-parse", e)
             | Ok messages ->

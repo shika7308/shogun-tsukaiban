@@ -82,6 +82,24 @@ type private World(repo: TempRepo) =
         Directory.CreateDirectory(Path.GetDirectoryName path) |> ignore
         File.WriteAllText(path, InboxYaml.serialize messages)
 
+    /// The real write path: senders drop a spool file, the cycle merges it.
+    /// WriteInbox skips that step, so only this exercises the merge branch.
+    member _.WriteSpool(a: AgentId, message: Message) =
+        let dir = RepoPaths.spoolDir repo.Paths a
+        Directory.CreateDirectory dir |> ignore
+        let file = Path.Combine(dir, $"%s{MessageId.value message.Id}.yaml")
+        // Hand-written in the shape inbox_write.sh emits, not via our own
+        // serializer — the fixture is the external contract, not a round-trip.
+        File.WriteAllText(
+            file,
+            $"id: %s{MessageId.value message.Id}\n"
+            + $"from: %s{Sender.value message.From}\n"
+            + $"content: %s{MessageContent.value message.Content}\n"
+            + $"type: %s{MessageType.value message.Type}\n"
+            + $"read: %b{MessageRead.value message.Read}\n"
+            + $"timestamp: '%s{Timestamp.value message.Timestamp}'\n"
+        )
+
     member _.ReadInbox(a: AgentId) =
         match InboxYaml.parse (File.ReadAllText(RepoPaths.inboxPath repo.Paths a)) with
         | Ok m -> m
@@ -125,6 +143,37 @@ let ``live idle agent with unread gets the inboxN nudge`` () : Task =
 
         let literals = w.Tmux.Sends |> Seq.filter (fun (_, s) -> s.StartsWith "literal:") |> List.ofSeq
         Assert.Equal<(string * string) list>([ "multiagent:0.1", "literal:inbox2" ], literals)
+    }
+
+[<Fact>]
+let ``a spool-delivered message is nudged in the same cycle`` () : Task =
+    task {
+        use repo = new TempRepo()
+        let w = World repo
+        let a = agentId "ashigaru1"
+        w.MakeIdle a
+        w.WriteSpool(a, msg "msg_m1" "other_info" false)
+
+        do! w.Cycle.Run(ctx "ashigaru1" "multiagent:0.1" Claude Live, t0, w.States)
+
+        // The merge accepting an id must not short-circuit the rest of the
+        // cycle — delivery happens now, not on some later tick.
+        let literals = w.Tmux.Sends |> Seq.filter (fun (_, s) -> s.StartsWith "literal:") |> List.ofSeq
+        Assert.Equal<(string * string) list>([ "multiagent:0.1", "literal:inbox1" ], literals)
+    }
+
+[<Fact>]
+let ``a spool-delivered clear_command is executed in the same cycle`` () : Task =
+    task {
+        use repo = new TempRepo()
+        let w = World repo
+        let a = agentId "ashigaru1"
+        w.MakeIdle a
+        w.WriteSpool(a, msg "msg_s1" "clear_command" false)
+
+        do! w.Cycle.Run(ctx "ashigaru1" "multiagent:0.1" Claude Live, t0, w.States)
+
+        Assert.Contains(("multiagent:0.1", "literal:/clear"), w.Tmux.Sends)
     }
 
 [<Fact>]

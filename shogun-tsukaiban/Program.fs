@@ -29,7 +29,10 @@ let private parseArgs (argv: string array) =
         | "--live-agents" :: names :: rest ->
             let set =
                 (names: string).Split(',')
-                |> Seq.traverseResultM (_.Trim() >> AgentId.create)
+                |> Seq.map _.Trim()
+                // A trailing comma is not a reason to refuse to start.
+                |> Seq.filter (String.IsNullOrEmpty >> not)
+                |> Seq.traverseResultM AgentId.create
                 |> Result.map Set.ofSeq
 
             match set with
@@ -77,7 +80,8 @@ let main argv =
 
     warnings |> List.iter (fun w -> logger.Warn("daemon", "config", w))
 
-    let tmux = RealTmux() :> ITmux
+    let tmux =
+        RealTmux(onWarn = fun m -> logger.Warn("daemon", "registry", m)) :> ITmux
 
     let agents =
         tmux.ListAgentPanes()
@@ -91,8 +95,9 @@ let main argv =
             { Agent = agent
               Pane = pane
               // Missing @agent_cli falls back codex-safe, as the legacy
-              // supervisor did.
-              Cli = cli |> Option.defaultValue CliType.Claude
+              // supervisor did: /new rather than /clear, no model switch, and
+              // the conservative 300s nudge throttle.
+              Cli = cli |> Option.defaultValue CliType.Codex
               Mode = mode })
 
     if List.isEmpty agents then

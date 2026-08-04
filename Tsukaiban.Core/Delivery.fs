@@ -95,8 +95,14 @@ type Delivery(tmux: ITmux, logger: Logger, ?delay: int -> Task) =
         }
 
     /// Recovery nudge (Phase2, copilot/kimi): Escape×2 + C-c, then a plain nudge.
+    /// Refuses the shogun pane for the same reason SendContextReset does:
+    /// Escape/C-c typed there would interrupt the Lord's own input.
     member this.SendRecoveryNudge(target: Sendee, text: string, cli: CliType) : Task<Result<unit, string>> =
         task {
+            if AgentId.toRole target.Id = Role.Shogun then
+                return Error "refusing recovery nudge for the shogun pane"
+            else
+
             let pane = target.Pane
 
             for key in [ "Escape"; "Escape"; "C-c" ] do
